@@ -377,6 +377,43 @@ await passo('Recuperação da palavra-passe', async () => {
 });
 
 // ----------------------------------------------------------------------
+// Quem se regista só escolhe nome, equipa, email e palavra-passe. Campos a mais no pedido (papel, admin, email já confirmado,
+// conta ativa, id...) são ignorados: ninguém se faz administrador nem salta a confirmação do email por escrever mais campos.
+await passo('Registo: campos a mais não dão privilégios', async () => {
+  const email = `extras-${sufixo}@exemplo.pt`;
+  const extras = {
+    role: 'admin', papel: 'admin', tipo: 'admin', admin: true, Admin: true, isAdmin: true, eAdmin: true,
+    emailConfirmado: true, emailVerificado: true, verificado: true, confirmado: true,
+    ativa: false, ativo: false, id: 1, contaId: 1, equipaId: 1, propria: false,
+  };
+  const sessao = new Sessao('com campos a mais');
+  const registo = await http('POST', '/api/conta/registar', { nome: `Extras ${sufixo}`, equipa: `Extras FC ${sufixo}`, email, palavraPasse: SENHA, ...extras }, anonima);
+  ok(registo.status === 201, 'registo com campos a mais = 201 (os campos que não existem são ignorados)', descricao(registo));
+
+  // «emailConfirmado: true» não saltou a confirmação: sem abrir o link do email não se entra
+  const antes = await http('POST', '/api/conta/entrar', { email, palavraPasse: SENHA }, sessao);
+  ok(antes.status === 403 && antes.json?.codigo === 'email_por_confirmar' && antes.setCookie.length === 0, 'e o email continua por confirmar (403, sem sessão)', descricao(antes));
+
+  ok((await http('POST', '/api/conta/confirmar-email', { token: await ultimoToken(email) }, anonima)).status === 204, 'a pessoa abre o link do email');
+  const entrada = await http('POST', '/api/conta/entrar', { email, palavraPasse: SENHA }, sessao);
+  ok(entrada.status === 200 && entrada.json?.admin === false, 'entra como utilizador normal (admin = false)', descricao(entrada));
+  ok((await http('GET', '/api/conta', undefined, sessao)).json?.admin === false, 'e a conta continua a não ser de administração');
+  const idDela = entrada.json?.id;
+  ok(Number.isInteger(idDela) && idDela !== 1, 'o id da conta é o que a base de dados deu, não o que o pedido trazia', JSON.stringify(entrada.json));
+
+  // sem poderes de administração
+  for (const [metodo, caminho, corpo] of [
+    ['GET', '/api/admin/utilizadores'], ['GET', '/api/admin/jogos'], ['GET', '/api/admin/registo'],
+    ['PUT', `/api/admin/utilizadores/${idDela}/papel`, { admin: true }], ['PUT', `/api/admin/utilizadores/${idDela}/papel`, { papel: 'admin' }],
+  ]) {
+    const r = await http(metodo, caminho, corpo, sessao);
+    ok(r.status === 403, `a conta nova não entra na administração: ${metodo} ${caminho} = 403`, descricao(r));
+  }
+  const equipas = (await http('GET', '/api/equipas', undefined, sessao)).json ?? [];
+  ok(equipas.filter((e) => e.propria).length === 1 && equipas.every((e) => e.id !== 1), 'e a equipa é a sua (uma só, que não é a de exemplo)', JSON.stringify(equipas));
+});
+
+// ----------------------------------------------------------------------
 // O nginx põe em X-Forwarded-For um único endereço (o do cliente). Aqui fala-se com a API diretamente, por isso cada
 // "cliente" é um endereço inventado (gama de documentação 198.51.100.0/24); o do próprio teste (127.0.0.1) fica de fora
 // dos limites por Limites__Ignorar (ver tests/api.sh), senão o resto do teste, que faz centenas de pedidos, bloqueava-se.
