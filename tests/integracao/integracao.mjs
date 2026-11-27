@@ -1515,8 +1515,27 @@ await passo('Cada conta só vê e altera o que é seu', async () => {
 // ----------------------------------------------------------------------
 // Escudos: cada equipa pode ter um (PNG, JPEG ou WebP, até 200 KB). Só o dono o muda; qualquer pessoa o vê.
 const PNG_MINIMO = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
-const JPEG_MINIMO = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
-const WEBP_MINIMO = Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x1a, 0, 0, 0]), Buffer.from('WEBPVP8 '), Buffer.alloc(14)]);
+// Imagens de 1x1 pixel verdadeiras (completas do princípio ao fim): a API confere a estrutura do ficheiro inteiro, não só o início
+const JPEG_MINIMO = Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDCooorzj7E/9k=', 'base64');
+const WEBP_MINIMO = Buffer.from('UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAdQjyLXo/+BiOh/AAA=', 'base64');
+
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (const b of bytes) {
+    crc ^= b;
+    for (let k = 0; k < 8; k++) crc = crc & 1 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** O PNG mínimo com um bloco extra (privado, ignorado pelos leitores) antes do IEND, para ter o tamanho que se quer. */
+function pngComEnchimento(bytesDeEnchimento) {
+  const nome = Buffer.from('prVt');
+  const dados = Buffer.alloc(bytesDeEnchimento);
+  const tamanho = Buffer.alloc(4); tamanho.writeUInt32BE(bytesDeEnchimento);
+  const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([nome, dados])));
+  return Buffer.concat([PNG_MINIMO.subarray(0, PNG_MINIMO.length - 12), tamanho, nome, dados, crc, PNG_MINIMO.subarray(PNG_MINIMO.length - 12)]);
+}
 
 /** Envia os bytes de uma imagem (não JSON) como corpo do pedido. */
 async function enviarImagem(metodo, caminho, bytes, sessao = principal, tipo = 'image/png') {
@@ -1556,6 +1575,23 @@ await passo('Escudos das equipas', async () => {
   ok(html.status === 400, 'escudos: HTML = 400', descricao(html));
   const grande = await enviarImagem('PUT', caminho, Buffer.concat([PNG_MINIMO, Buffer.alloc(200 * 1024)]));
   ok(grande.status === 413 && /200 KB/.test(grande.texto), 'escudos: mais de 200 KB = 413', descricao(grande));
+  // ficheiros que só começam como imagem: o que vem depois (HTML, PHP...) não pode ir para a base de dados nem ser servido
+  const intruso = Buffer.from('<html><script>alert(1)</script></html><?php echo 1; ?>');
+  const poliglotas = {
+    'um PNG com HTML colado a seguir ao IEND': [Buffer.concat([PNG_MINIMO, intruso]), 'image/png'],
+    'um JPEG com HTML colado a seguir ao EOI': [Buffer.concat([JPEG_MINIMO, intruso]), 'image/jpeg'],
+    'um JPEG com HTML e outro EOI no fim': [Buffer.concat([JPEG_MINIMO, intruso, Buffer.from([0xff, 0xd9])]), 'image/jpeg'],
+    'um WebP com HTML colado no fim': [Buffer.concat([WEBP_MINIMO, intruso]), 'image/webp'],
+    'um PNG cortado a meio': [PNG_MINIMO.subarray(0, PNG_MINIMO.length - 8), 'image/png'],
+    'só a assinatura de um PNG': [Buffer.concat([PNG_MINIMO.subarray(0, 8), Buffer.alloc(64)]), 'image/png'],
+  };
+  for (const [nome, [bytes, tipo]] of Object.entries(poliglotas)) {
+    const r = await enviarImagem('PUT', caminho, bytes, principal, tipo);
+    ok(r.status === 400 && /incompleta ou tem dados a mais/.test(r.texto), `escudos: ${nome} = 400`, descricao(r));
+  }
+  // o nome do ficheiro e o Content-Type não contam: só o conteúdo (selfie.jpg.php com HTML dentro é HTML)
+  const comoJpgPhp = await enviarImagem('PUT', caminho, Buffer.from('<?php system($_GET["c"]); ?>'), principal, 'image/jpeg');
+  ok(comoJpgPhp.status === 400, 'escudos: código PHP a fingir que é JPEG = 400', descricao(comoJpgPhp));
   ok((await fetch(API + caminho)).status === 404, 'escudos: os pedidos recusados não guardaram nada');
 
   // guardar: PNG
@@ -1596,7 +1632,7 @@ await passo('Escudos das equipas', async () => {
   const webp = await enviarImagem('PUT', caminho, WEBP_MINIMO);
   ok(webp.status === 200 && (await fetch(API + caminho)).headers.get('content-type') === 'image/webp', 'escudos: e depois um WebP');
   ok(webp.json?.escudo > troca.json?.escudo, 'escudos: cada troca tem uma versão nova');
-  ok((await enviarImagem('PUT', caminho, Buffer.concat([PNG_MINIMO, Buffer.alloc(100 * 1024)]))).status === 200, 'escudos: até 200 KB é aceite');
+  ok((await enviarImagem('PUT', caminho, pngComEnchimento(100 * 1024))).status === 200, 'escudos: até 200 KB é aceite (um PNG verdadeiro com 100 KB)');
 
   // tirar o escudo
   ok((await http('DELETE', caminho)).status === 204, 'escudos: DELETE = 204');
