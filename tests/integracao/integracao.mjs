@@ -4,7 +4,9 @@
 //
 // Precisa da API a correr e de uma base de dados ACABADA DE CRIAR com db/init/*.sql: a primeira conta que o teste
 // regista e confirma herda os dados de exemplo (equipas e jogos sem dono). A API tem de enviar os emails para uma caixa
-// de correio de teste (Mailpit: SMTP 1025, API http em EMAIL_API=http://localhost:8025). Sai com código 1 se alguma verificação falhar.
+// de correio de teste (Mailpit: SMTP 1025, API http em EMAIL_API=http://localhost:8025). A API tem de ter
+// Administracao__Emails=admin-teste@exemplo.pt (é o email da conta de admin que o passo da administração regista; ver
+// tests/api.sh). Sai com código 1 se alguma verificação falhar.
 import fs from 'node:fs';
 import path from 'node:path';
 import * as signalR from '@microsoft/signalr';
@@ -141,6 +143,9 @@ await passo('Contas: sem sessão, registo, entrada, saída', async () => {
     ['palavra-passe curta', { nome: 'Ana', equipa: 'Equipa', email: emailPrincipal, palavraPasse: 'curta' }],
     ['palavra-passe só com espaços', { nome: 'Ana', equipa: 'Equipa', email: emailPrincipal, palavraPasse: ' '.repeat(10) }],
     ['palavra-passe gigante', { nome: 'Ana', equipa: 'Equipa', email: emailPrincipal, palavraPasse: 'x'.repeat(129) }],
+    ['palavra-passe sem número', { nome: 'Ana', equipa: 'Equipa', email: emailPrincipal, palavraPasse: 'so-com-letras' }],
+    ['palavra-passe sem letra', { nome: 'Ana', equipa: 'Equipa', email: emailPrincipal, palavraPasse: '12345678' }],
+    ['palavra-passe comum', { nome: 'Ana', equipa: 'Equipa', email: emailPrincipal, palavraPasse: 'Password123' }],
   ];
   for (const [nome, corpo] of invalidos) {
     const r = await http('POST', '/api/conta/registar', corpo, new Sessao('inválida'));
@@ -333,7 +338,8 @@ await passo('Recuperação da palavra-passe', async () => {
     const r = await http('POST', '/api/conta/redefinir-palavra-passe', corpo, anonima);
     ok(r.status === 400 && r.json?.codigo === 'link_invalido' && r.setCookie.length === 0, `palavra-passe nova com código inválido (${nome}) = 400 link_invalido`, descricao(r));
   }
-  for (const [nome, palavraPasse, parte] of [['curta', 'curta', 'pelo menos 8'], ['só espaços', ' '.repeat(10), 'só espaços'], ['gigante', 'x'.repeat(129), '128'], ['em falta', undefined, 'pelo menos 8']]) {
+  for (const [nome, palavraPasse, parte] of [['curta', 'curta', 'pelo menos 8'], ['só espaços', ' '.repeat(10), 'só espaços'], ['gigante', 'x'.repeat(129), '128'], ['em falta', undefined, 'pelo menos 8'],
+    ['sem número', 'so-com-letras', 'uma letra e um número'], ['sem letra', '12345678', 'uma letra e um número'], ['comum', 'Password123', 'demasiado comum']]) {
     const r = await http('POST', '/api/conta/redefinir-palavra-passe', { token: tokenA, palavraPasse }, anonima);
     ok(r.status === 400 && r.json?.codigo === undefined && r.json?.erro?.includes(parte) && /^[A-ZÁ-Ú]/.test(r.json.erro), `palavra-passe nova ${nome} = 400 com a explicação (e o código não se gasta)`, descricao(r));
   }
@@ -368,6 +374,135 @@ await passo('Recuperação da palavra-passe', async () => {
   ok((await http('POST', '/api/conta/redefinir-palavra-passe', { token: tokenU, palavraPasse: NOVA }, anonima)).status === 204, 'escolhe a palavra-passe nova');
   const entrouU = await http('POST', '/api/conta/entrar', { email: emailU, palavraPasse: NOVA }, new Sessao('por confirmar'));
   ok(entrouU.status === 200, 'e entra logo: abrir o link do email também confirmou a conta', descricao(entrouU));
+});
+
+// ----------------------------------------------------------------------
+// Quem se regista só escolhe nome, equipa, email e palavra-passe. Campos a mais no pedido (papel, admin, email já confirmado,
+// conta ativa, id...) são ignorados: ninguém se faz administrador nem salta a confirmação do email por escrever mais campos.
+await passo('Registo: campos a mais não dão privilégios', async () => {
+  const email = `extras-${sufixo}@exemplo.pt`;
+  const extras = {
+    role: 'admin', papel: 'admin', tipo: 'admin', admin: true, Admin: true, isAdmin: true, eAdmin: true,
+    emailConfirmado: true, emailVerificado: true, verificado: true, confirmado: true,
+    ativa: false, ativo: false, id: 1, contaId: 1, equipaId: 1, propria: false,
+  };
+  const sessao = new Sessao('com campos a mais');
+  const registo = await http('POST', '/api/conta/registar', { nome: `Extras ${sufixo}`, equipa: `Extras FC ${sufixo}`, email, palavraPasse: SENHA, ...extras }, anonima);
+  ok(registo.status === 201, 'registo com campos a mais = 201 (os campos que não existem são ignorados)', descricao(registo));
+
+  // «emailConfirmado: true» não saltou a confirmação: sem abrir o link do email não se entra
+  const antes = await http('POST', '/api/conta/entrar', { email, palavraPasse: SENHA }, sessao);
+  ok(antes.status === 403 && antes.json?.codigo === 'email_por_confirmar' && antes.setCookie.length === 0, 'e o email continua por confirmar (403, sem sessão)', descricao(antes));
+
+  ok((await http('POST', '/api/conta/confirmar-email', { token: await ultimoToken(email) }, anonima)).status === 204, 'a pessoa abre o link do email');
+  const entrada = await http('POST', '/api/conta/entrar', { email, palavraPasse: SENHA }, sessao);
+  ok(entrada.status === 200 && entrada.json?.admin === false, 'entra como utilizador normal (admin = false)', descricao(entrada));
+  ok((await http('GET', '/api/conta', undefined, sessao)).json?.admin === false, 'e a conta continua a não ser de administração');
+  const idDela = entrada.json?.id;
+  ok(Number.isInteger(idDela) && idDela !== 1, 'o id da conta é o que a base de dados deu, não o que o pedido trazia', JSON.stringify(entrada.json));
+
+  // sem poderes de administração
+  for (const [metodo, caminho, corpo] of [
+    ['GET', '/api/admin/utilizadores'], ['GET', '/api/admin/jogos'], ['GET', '/api/admin/registo'],
+    ['PUT', `/api/admin/utilizadores/${idDela}/papel`, { admin: true }], ['PUT', `/api/admin/utilizadores/${idDela}/papel`, { papel: 'admin' }],
+  ]) {
+    const r = await http(metodo, caminho, corpo, sessao);
+    ok(r.status === 403, `a conta nova não entra na administração: ${metodo} ${caminho} = 403`, descricao(r));
+  }
+  const equipas = (await http('GET', '/api/equipas', undefined, sessao)).json ?? [];
+  ok(equipas.filter((e) => e.propria).length === 1 && equipas.every((e) => e.id !== 1), 'e a equipa é a sua (uma só, que não é a de exemplo)', JSON.stringify(equipas));
+});
+
+// ----------------------------------------------------------------------
+// Entradas hostis: texto com SQL e números que não fazem sentido. O SQL vai sempre com parâmetros (o texto é só texto) e os
+// números são conferidos no servidor (e outra vez na base de dados, com CHECK).
+await passo('Entradas hostis: SQL injection e números inválidos', async () => {
+  const email = `hostil-${sufixo}@exemplo.pt`;
+  const sessao = new Sessao('hostil');
+  ok((await http('POST', '/api/conta/registar', { nome: `Hostil ${sufixo}`, equipa: `Hostil FC ${sufixo}`, email, palavraPasse: SENHA }, anonima)).status === 201, 'conta para os testes hostis criada');
+  ok((await http('POST', '/api/conta/confirmar-email', { token: await ultimoToken(email) }, anonima)).status === 204, 'e confirmada');
+  ok((await http('POST', '/api/conta/entrar', { email, palavraPasse: SENHA }, sessao)).status === 200, 'e com a sessão aberta');
+  const minhaEquipa = (await http('GET', '/api/equipas', undefined, sessao)).json?.find((e) => e.propria);
+  ok(!!minhaEquipa, 'a conta tem a sua equipa');
+
+  // SQL na entrada: nunca entra, nunca dá erro de servidor
+  const tentativas = [
+    { email: "' OR 1=1; --", palavraPasse: "' OR '1'='1" },
+    { email: "a' OR '1'='1@exemplo.pt", palavraPasse: "x' OR '1'='1" },
+    { email, palavraPasse: "' OR '1'='1" },
+    { email, palavraPasse: "x'; UPDATE contas SET admin = true; --" },
+    { email: `${email}' --`, palavraPasse: SENHA },
+  ];
+  for (const t of tentativas) {
+    const r = await http('POST', '/api/conta/entrar', t, new Sessao('injeção'));
+    ok([400, 401].includes(r.status) && r.setCookie.length === 0, `entrar com SQL (${t.email.slice(0, 24)} / ${t.palavraPasse.slice(0, 18)}) = ${r.status} e sem sessão`, descricao(r));
+  }
+  ok((await http('GET', '/api/conta', undefined, sessao)).json?.admin === false, 'e nenhuma conta passou a administradora');
+
+  // SQL guardado como texto: fica igual ao que se escreveu e a tabela continua lá
+  const nomeEquipa = "Robert'); DROP TABLE equipas;--";
+  const criada = await http('POST', '/api/equipas', { nome: nomeEquipa }, sessao);
+  ok(criada.status === 201, 'uma equipa com SQL no nome é criada como outra qualquer', descricao(criada));
+  const lista = await http('GET', '/api/equipas', undefined, sessao);
+  ok(lista.status === 200 && lista.json?.some((e) => e.nome === nomeEquipa), 'e o nome fica guardado tal e qual (texto) e a tabela das equipas continua a existir', descricao(lista));
+  const nomeJogador = "'; DELETE FROM jogadores; --";
+  const jogador = await http('POST', `/api/equipas/${minhaEquipa?.id}/jogadores`, { numero: 7, nome: nomeJogador, posicao: 'PE' }, sessao);
+  ok(jogador.status === 201, 'um jogador com SQL no nome também', descricao(jogador));
+  ok((await http('GET', `/api/equipas/${minhaEquipa?.id}/jogadores`, undefined, sessao)).json?.some((j) => j.nome === nomeJogador && j.numero === 7), 'e fica guardado como texto');
+  // SQL no endereço
+  for (const caminho of ['/api/jogos/1%20OR%201=1', `/api/equipas/${minhaEquipa?.id}%20OR%201=1/jogadores`, `/api/equipas/${minhaEquipa?.id}/estatisticas?parte=1%20OR%201=1`, "/api/jogos/1;DROP%20TABLE%20jogos"]) {
+    const r = await http('GET', caminho, undefined, sessao);
+    ok([400, 404].includes(r.status), `SQL no endereço (${caminho.slice(0, 40)}) = ${r.status}, não 200 nem 500`, descricao(r));
+  }
+
+  // Números que não fazem sentido: -1, 0, 1.5, enormes, texto, vazio
+  for (const [nome, numero] of [['-1', -1], ['0', 0], ['100', 100], ['1,5', 1.5], ['999999999', 999999999], ['99999999999999999999', 99999999999999999999], ['texto', 'abc'], ['vazio', null], ['lista', [1]]]) {
+    const r = await http('POST', `/api/equipas/${minhaEquipa?.id}/jogadores`, { numero, nome: 'Numero', posicao: 'PE' }, sessao);
+    ok(r.status === 400, `número de camisola ${nome} = 400`, descricao(r));
+  }
+  ok((await http('GET', `/api/equipas/${minhaEquipa?.id}/jogadores`, undefined, sessao)).json?.length === 1, 'e nenhum destes pedidos criou jogadores');
+  for (const [nome, id] of [['-1', -1], ['0', 0], ['1,5', 1.5], ['999999999', 999999999], ['texto', 'abc']]) {
+    const r = await http('POST', '/api/jogos', { casaId: minhaEquipa?.id, foraId: id }, sessao);
+    ok(r.status >= 400 && r.status < 500, `jogo contra a equipa ${nome} = ${r.status} (recusado)`, descricao(r));
+  }
+  ok(((await http('GET', '/api/jogos', undefined, sessao)).json ?? []).length === 0, 'e nenhum jogo foi criado');
+});
+
+// ----------------------------------------------------------------------
+// O nginx põe em X-Forwarded-For um único endereço (o do cliente). Aqui fala-se com a API diretamente, por isso cada
+// "cliente" é um endereço inventado (gama de documentação 198.51.100.0/24); o do próprio teste (127.0.0.1) fica de fora
+// dos limites por Limites__Ignorar (ver tests/api.sh), senão o resto do teste, que faz centenas de pedidos, bloqueava-se.
+await passo('Limites por endereço IP: entrar, registar e pedir emails', async () => {
+  const novoIp = () => `198.51.100.${1 + Math.floor(Math.random() * 250)}`;
+  const ips = new Set();
+  while (ips.size < 4) ips.add(novoIp());
+  const [atacante, outro, registador, pedinte] = [...ips];
+  const comIp = async (ip, caminho, corpo) => {
+    const r = await fetch(API + caminho, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': ip }, body: JSON.stringify(corpo) });
+    return { status: r.status, espera: r.headers.get('retry-after'), texto: await r.text() };
+  };
+
+  // Entrar: um email diferente a cada tentativa (não é o limite por email); 20 falhas e a 21.ª já é 429
+  const estados = [];
+  for (let i = 0; i < 21; i++) estados.push((await comIp(atacante, '/api/conta/entrar', { email: `ninguem-${sufixo}-${i}@exemplo.pt`, palavraPasse: `errada-${i}-xxxxx` })).status);
+  ok(estados.slice(0, 20).every((e) => e === 401) && estados[20] === 429, `20 falhas com emails diferentes bloqueiam o endereço: 401×20 e depois 429 (${estados})`);
+  const seguinte = await comIp(atacante, '/api/conta/entrar', { email: `ninguem-${sufixo}-x@exemplo.pt`, palavraPasse: 'errada-xxxxx' });
+  ok(seguinte.status === 429 && Number(seguinte.espera) > 0 && typeof JSON.parse(seguinte.texto).erro === 'string',
+    'o 429 traz a mensagem e quanto esperar (Retry-After)', `${seguinte.status} ${seguinte.espera} ${seguinte.texto}`);
+  ok((await comIp(outro, '/api/conta/entrar', { email: `ninguem-${sufixo}-y@exemplo.pt`, palavraPasse: 'errada-xxxxx' })).status === 401, 'outro endereço não é afetado (401 e não 429)');
+  // Escrever endereços falsos à frente não serve de nada: conta o último, que é o que o nginx pôs
+  ok((await comIp(`6.6.6.6, 7.7.7.7, ${atacante}`, '/api/conta/entrar', { email: `ninguem-${sufixo}-z@exemplo.pt`, palavraPasse: 'errada-xxxxx' })).status === 429,
+    'um X-Forwarded-For com endereços inventados à frente não contorna o limite');
+
+  // Registar: 10 pedidos por hora e por endereço (pedidos inválidos: não criam contas)
+  const registos = [];
+  for (let i = 0; i < 11; i++) registos.push((await comIp(registador, '/api/conta/registar', {})).status);
+  ok(registos.slice(0, 10).every((e) => e === 400) && registos[10] === 429, `registar: 10 pedidos passam e o 11.º é 429 (${registos})`);
+
+  // Pedir emails (confirmação e recuperação partilham o limite): 10 em 15 minutos
+  const pedidos = [];
+  for (let i = 0; i < 11; i++) pedidos.push((await comIp(pedinte, i % 2 ? '/api/conta/esqueci-palavra-passe' : '/api/conta/reenviar-confirmacao', { email: `ninguem-${sufixo}-p${i}@exemplo.pt` })).status);
+  ok(pedidos.slice(0, 10).every((e) => e === 204) && pedidos[10] === 429, `pedir emails: 10 pedidos passam e o 11.º é 429 (${pedidos})`);
 });
 
 // ----------------------------------------------------------------------
@@ -731,7 +866,7 @@ await passo('Eventos e tempo real (SignalR / WebSockets)', async () => {
   const antes = recebidos.length;
   ok((await http('DELETE', `/api/jogos/${id}/eventos/${golo.json.id}`)).status === 204, 'DELETE evento = 204');
   ok(await ate(() => recebidos.length > antes), 'o dashboard recebe a atualização após apagar');
-  ok(recebidos.at(-1).equipas.find((e) => e.equipaId === casaId)?.golos === 0, 'depois de apagar o golo, 0 golos');
+  ok(await ate(() => recebidos.at(-1)?.equipas.find((e) => e.equipaId === casaId)?.golos === 0), 'depois de apagar o golo, 0 golos');
   ok((await http('DELETE', `/api/jogos/${id}/eventos/${golo.json.id}`)).status === 404, 'apagar o mesmo evento outra vez = 404');
   ok((await http('DELETE', `/api/jogos/99999/eventos/${defesa.json.id}`)).status === 404, 'apagar evento com jogo errado = 404');
 
@@ -1472,8 +1607,27 @@ await passo('Cada conta só vê e altera o que é seu', async () => {
 // ----------------------------------------------------------------------
 // Escudos: cada equipa pode ter um (PNG, JPEG ou WebP, até 200 KB). Só o dono o muda; qualquer pessoa o vê.
 const PNG_MINIMO = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
-const JPEG_MINIMO = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
-const WEBP_MINIMO = Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x1a, 0, 0, 0]), Buffer.from('WEBPVP8 '), Buffer.alloc(14)]);
+// Imagens de 1x1 pixel verdadeiras (completas do princípio ao fim): a API confere a estrutura do ficheiro inteiro, não só o início
+const JPEG_MINIMO = Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDCooorzj7E/9k=', 'base64');
+const WEBP_MINIMO = Buffer.from('UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAdQjyLXo/+BiOh/AAA=', 'base64');
+
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (const b of bytes) {
+    crc ^= b;
+    for (let k = 0; k < 8; k++) crc = crc & 1 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** O PNG mínimo com um bloco extra (privado, ignorado pelos leitores) antes do IEND, para ter o tamanho que se quer. */
+function pngComEnchimento(bytesDeEnchimento) {
+  const nome = Buffer.from('prVt');
+  const dados = Buffer.alloc(bytesDeEnchimento);
+  const tamanho = Buffer.alloc(4); tamanho.writeUInt32BE(bytesDeEnchimento);
+  const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([nome, dados])));
+  return Buffer.concat([PNG_MINIMO.subarray(0, PNG_MINIMO.length - 12), tamanho, nome, dados, crc, PNG_MINIMO.subarray(PNG_MINIMO.length - 12)]);
+}
 
 /** Envia os bytes de uma imagem (não JSON) como corpo do pedido. */
 async function enviarImagem(metodo, caminho, bytes, sessao = principal, tipo = 'image/png') {
@@ -1513,6 +1667,23 @@ await passo('Escudos das equipas', async () => {
   ok(html.status === 400, 'escudos: HTML = 400', descricao(html));
   const grande = await enviarImagem('PUT', caminho, Buffer.concat([PNG_MINIMO, Buffer.alloc(200 * 1024)]));
   ok(grande.status === 413 && /200 KB/.test(grande.texto), 'escudos: mais de 200 KB = 413', descricao(grande));
+  // ficheiros que só começam como imagem: o que vem depois (HTML, PHP...) não pode ir para a base de dados nem ser servido
+  const intruso = Buffer.from('<html><script>alert(1)</script></html><?php echo 1; ?>');
+  const poliglotas = {
+    'um PNG com HTML colado a seguir ao IEND': [Buffer.concat([PNG_MINIMO, intruso]), 'image/png'],
+    'um JPEG com HTML colado a seguir ao EOI': [Buffer.concat([JPEG_MINIMO, intruso]), 'image/jpeg'],
+    'um JPEG com HTML e outro EOI no fim': [Buffer.concat([JPEG_MINIMO, intruso, Buffer.from([0xff, 0xd9])]), 'image/jpeg'],
+    'um WebP com HTML colado no fim': [Buffer.concat([WEBP_MINIMO, intruso]), 'image/webp'],
+    'um PNG cortado a meio': [PNG_MINIMO.subarray(0, PNG_MINIMO.length - 8), 'image/png'],
+    'só a assinatura de um PNG': [Buffer.concat([PNG_MINIMO.subarray(0, 8), Buffer.alloc(64)]), 'image/png'],
+  };
+  for (const [nome, [bytes, tipo]] of Object.entries(poliglotas)) {
+    const r = await enviarImagem('PUT', caminho, bytes, principal, tipo);
+    ok(r.status === 400 && /incompleta ou tem dados a mais/.test(r.texto), `escudos: ${nome} = 400`, descricao(r));
+  }
+  // o nome do ficheiro e o Content-Type não contam: só o conteúdo (selfie.jpg.php com HTML dentro é HTML)
+  const comoJpgPhp = await enviarImagem('PUT', caminho, Buffer.from('<?php system($_GET["c"]); ?>'), principal, 'image/jpeg');
+  ok(comoJpgPhp.status === 400, 'escudos: código PHP a fingir que é JPEG = 400', descricao(comoJpgPhp));
   ok((await fetch(API + caminho)).status === 404, 'escudos: os pedidos recusados não guardaram nada');
 
   // guardar: PNG
@@ -1553,7 +1724,7 @@ await passo('Escudos das equipas', async () => {
   const webp = await enviarImagem('PUT', caminho, WEBP_MINIMO);
   ok(webp.status === 200 && (await fetch(API + caminho)).headers.get('content-type') === 'image/webp', 'escudos: e depois um WebP');
   ok(webp.json?.escudo > troca.json?.escudo, 'escudos: cada troca tem uma versão nova');
-  ok((await enviarImagem('PUT', caminho, Buffer.concat([PNG_MINIMO, Buffer.alloc(100 * 1024)]))).status === 200, 'escudos: até 200 KB é aceite');
+  ok((await enviarImagem('PUT', caminho, pngComEnchimento(100 * 1024))).status === 200, 'escudos: até 200 KB é aceite (um PNG verdadeiro com 100 KB)');
 
   // tirar o escudo
   ok((await http('DELETE', caminho)).status === 204, 'escudos: DELETE = 204');
@@ -1720,6 +1891,481 @@ await passo('Exportação para Excel', async () => {
     const novo = await descarregar(`/api/jogos/${jogoNovo.id}/exportar.xlsx`, 'jogo-novo.xlsx');
     ok(novo.r.status === 200 && novo.bytes[0] === 0x50, 'exportar um jogo com poucos eventos também funciona', `HTTP ${novo.r.status}`);
   }
+});
+
+// ----------------------------------------------------------------------
+// Administração (/api/admin). O primeiro admin vem da configuração da API (Administracao__Emails, ver tests/api.sh):
+// a conta regista-se como as outras e passa a admin ao entrar. Os outros papéis mudam-se pela própria API.
+const emailAdmin = process.env.ADMIN_EMAIL ?? 'admin-teste@exemplo.pt';
+
+await passo('Administração: acesso, contas, jogos, eventos e registo', async () => {
+  const admin = new Sessao('admin');
+  const nomeAdmin = 'Admin Teste';
+  const utilizadores = async () => (await http('GET', '/api/admin/utilizadores', undefined, admin)).json;
+  const daConta = async (email) => (await utilizadores())?.find((u) => u.email === email);
+  const novaConta = async (nome, email, confirmar = true) => {
+    const r = await http('POST', '/api/conta/registar', { nome, equipa: `${nome} FC ${sufixo}`, email, palavraPasse: SENHA }, anonima);
+    ok(r.status === 201, `conta ${email} criada`, descricao(r));
+    if (confirmar) ok((await http('POST', '/api/conta/confirmar-email', { token: await ultimoToken(email) }, anonima)).status === 204, `e confirmada (${email})`);
+  };
+
+  // ---- Quem não é admin não entra: sem sessão 401, com uma conta normal 403 (e nada muda)
+  const rotas = [
+    ['GET', '/api/admin/utilizadores'], ['PUT', '/api/admin/utilizadores/1/papel', { papel: 'admin' }],
+    ['PUT', '/api/admin/utilizadores/1/ativa', { ativa: false }], ['POST', '/api/admin/utilizadores/1/repor-palavra-passe'],
+    ['POST', '/api/admin/utilizadores/1/eliminar', { email: 'alguem@exemplo.pt' }],
+    ['PUT', '/api/admin/utilizadores/1', { nome: 'Alguém', email: 'alguem@exemplo.pt' }], ['GET', '/api/admin/utilizadores/1/exportar'],
+    ['GET', '/api/admin/jogos/2/exportar'], ['PUT', '/api/admin/jogos/2/terminado', { terminado: true }], ['DELETE', '/api/admin/jogos/2'],
+    ['GET', '/api/admin/email'], ['POST', '/api/admin/email/testar'],
+    ['GET', '/api/admin/jogos'], ['GET', '/api/admin/jogos/2'], ['GET', '/api/admin/jogos/2/eventos'],
+    ['PUT', '/api/admin/jogos/2/eventos/1', {}], ['DELETE', '/api/admin/jogos/2/eventos/1'], ['GET', '/api/admin/registo'],
+  ];
+  for (const [metodo, caminho, corpo] of rotas) {
+    const semSessao = await http(metodo, caminho, corpo, anonima);
+    ok(semSessao.status === 401, `administração sem sessão: ${metodo} ${caminho} = 401`, descricao(semSessao));
+    const normal = await http(metodo, caminho, corpo, segunda);
+    ok(normal.status === 403 && typeof normal.json?.erro === 'string', `administração com uma conta normal: ${metodo} ${caminho} = 403`, descricao(normal));
+  }
+  ok((await http('GET', '/api/admin/jogos/2', undefined, anonima)).setCookie.length === 0, 'e a recusa não mexe nos cookies');
+  const contaNormal = await http('GET', '/api/conta', undefined, segunda);
+  ok(contaNormal.json?.admin === false, 'GET /api/conta de uma conta normal: admin = false', descricao(contaNormal));
+  ok((await http('GET', '/api/conta', undefined, principal)).json?.admin === false, 'a conta principal também não é admin (registar-se não dá o papel)');
+
+  // ---- O primeiro admin: o email está em Administracao__Emails; passa a admin ao entrar
+  const registoAdmin = await http('POST', '/api/conta/registar', { nome: nomeAdmin, equipa: `Admin FC ${sufixo}`, email: emailAdmin, palavraPasse: SENHA }, anonima);
+  if (registoAdmin.status === 201) {
+    ok((await http('POST', '/api/conta/confirmar-email', { token: await ultimoToken(emailAdmin) }, anonima)).status === 204, 'a conta de admin confirma o email');
+  } else {
+    ok(registoAdmin.status === 409, 'a conta de admin já existia (de uma corrida anterior)', descricao(registoAdmin));
+  }
+  const entrouAdmin = await http('POST', '/api/conta/entrar', { email: emailAdmin, palavraPasse: SENHA }, admin);
+  ok(entrouAdmin.status === 200 && entrouAdmin.json?.admin === true, 'o email da configuração entra como admin', descricao(entrouAdmin));
+  ok((await http('GET', '/api/conta', undefined, admin)).json?.admin === true, 'GET /api/conta: admin = true');
+  const idAdmin = (await daConta(emailAdmin))?.id;
+  ok(idAdmin > 0, 'a conta de admin aparece na lista de contas');
+
+  // ---- Contas: lista com tudo o que a página mostra, sem nada secreto
+  const respostaLista = await http('GET', '/api/admin/utilizadores', undefined, admin);
+  ok(respostaLista.status === 200 && /no-store/.test(respostaLista.cabecalhos.get('cache-control') ?? ''), 'GET utilizadores = 200 (e fora da cache)', descricao(respostaLista));
+  const lista = respostaLista.json;
+  ok(Array.isArray(lista) && lista.every((u) => JSON.stringify(Object.keys(u).sort()) === '["criadoEm","email","equipa","estado","id","jogos","nome","papel","ultimoAcessoEm"]'),
+    'cada conta traz id, nome, email, papel, estado, equipa, jogos, data de criação e último acesso', JSON.stringify(lista?.[0]));
+  ok(!/hash|palavra|token/i.test(respostaLista.texto), 'e nenhum campo guarda palavras-passe, hashes ou códigos');
+  const dePrincipal = lista?.find((u) => u.email === emailPrincipal);
+  ok(dePrincipal?.estado === 'ativo' && dePrincipal.papel === 'normal' && dePrincipal.nome === `Principal ${sufixo}` && dePrincipal.equipa === equipaPrincipal && dePrincipal.jogos > 0,
+    'a conta principal: ativa, normal, com equipa e jogos', JSON.stringify(dePrincipal));
+  const deSegunda = lista?.find((u) => u.email === emailSegunda);
+  ok(deSegunda?.estado === 'ativo' && deSegunda.papel === 'normal' && deSegunda.equipa === equipaSegunda, 'a segunda conta: ativa, normal, com a sua equipa', JSON.stringify(deSegunda));
+  ok(lista?.find((u) => u.id === idAdmin)?.papel === 'admin', 'e a conta de admin tem o papel admin');
+  const emailPorConfirmar = `admin-porconfirmar-${sufixo}@exemplo.pt`;
+  await novaConta('Por Confirmar Admin', emailPorConfirmar, false);
+  const porConfirmar = await daConta(emailPorConfirmar);
+  ok(porConfirmar?.estado === 'por_confirmar' && porConfirmar.papel === 'normal', 'uma conta que não confirmou o email aparece como por_confirmar', JSON.stringify(porConfirmar));
+
+  // ---- Papel: normal / admin
+  const idSegunda = deSegunda?.id;
+  const papel = (id, corpo, sessao = admin) => http('PUT', `/api/admin/utilizadores/${id}/papel`, corpo, sessao);
+  let r = await papel(idAdmin, { papel: 'normal' });
+  ok(r.status === 400 && /própria conta/.test(r.texto), 'ninguém muda o próprio papel = 400', descricao(r));
+  for (const [nome, corpo] of [['papel que não existe', { papel: 'dono' }], ['sem papel', {}], ['em maiúsculas', { papel: 'ADMIN' }]]) {
+    r = await papel(idSegunda, corpo);
+    ok(r.status === 400 && typeof r.json?.erro === 'string', `papel inválido (${nome}) = 400`, descricao(r));
+  }
+  ok((await papel(999999, { papel: 'admin' })).status === 404, 'papel de uma conta que não existe = 404');
+  r = await papel(idSegunda, { papel: 'normal' });
+  ok(r.status === 409, 'dar o papel que a conta já tem = 409', descricao(r));
+  r = await papel(porConfirmar?.id, { papel: 'admin' });
+  ok(r.status === 409 && /ativa/.test(r.texto), 'uma conta por confirmar não pode ser admin = 409', descricao(r));
+  ok((await daConta(emailSegunda))?.papel === 'normal', 'e nada mudou depois destes pedidos');
+
+  r = await papel(idSegunda, { papel: 'admin' });
+  ok(r.status === 204, 'tornar a segunda conta admin = 204', descricao(r));
+  ok((await daConta(emailSegunda))?.papel === 'admin', 'a lista mostra o papel novo');
+  ok((await http('GET', '/api/conta', undefined, segunda)).json?.admin === true, 'a sessão que a segunda conta já tinha passa logo a admin');
+  ok((await http('GET', '/api/admin/utilizadores', undefined, segunda)).status === 200, 'e já entra na administração');
+  r = await papel(idSegunda, { papel: 'normal' }, segunda);
+  ok(r.status === 400, 'o novo admin também não muda o próprio papel = 400', descricao(r));
+
+  // Um admin tira o papel a outro; a conta da configuração volta a ser admin quando entra outra vez
+  r = await papel(idAdmin, { papel: 'normal' }, segunda);
+  ok(r.status === 204, 'um admin tira o papel a outro = 204', descricao(r));
+  ok((await http('GET', '/api/admin/utilizadores', undefined, admin)).status === 403, 'a sessão da conta que perdeu o papel deixa logo de entrar (403)');
+  const reentrou = await http('POST', '/api/conta/entrar', { email: emailAdmin, palavraPasse: SENHA }, admin);
+  ok(reentrou.status === 200 && reentrou.json?.admin === true, 'o email da configuração volta a ser admin ao entrar', descricao(reentrou));
+  ok((await http('GET', '/api/admin/utilizadores', undefined, admin)).status === 200, 'e a administração volta a abrir');
+
+  r = await papel(idSegunda, { papel: 'normal' });
+  ok(r.status === 204, 'tirar o papel de admin à segunda conta = 204', descricao(r));
+  ok((await http('GET', '/api/admin/registo', undefined, segunda)).status === 403, 'a segunda conta deixa logo de ser admin (403)');
+  ok((await http('GET', '/api/conta', undefined, segunda)).json?.admin === false, 'GET /api/conta: admin = false');
+
+  // ---- Desativar e voltar a ativar uma conta
+  const emailVitima = `desativar-${sufixo}@exemplo.pt`;
+  await novaConta('Desativar', emailVitima);
+  const aparelho1 = new Sessao('conta a desativar 1');
+  const aparelho2 = new Sessao('conta a desativar 2');
+  ok((await http('POST', '/api/conta/entrar', { email: emailVitima, palavraPasse: SENHA }, aparelho1)).status === 200
+    && (await http('POST', '/api/conta/entrar', { email: emailVitima, palavraPasse: SENHA }, aparelho2)).status === 200, 'a conta a desativar tem a sessão aberta em dois aparelhos');
+  const equipaVitima = (await http('GET', '/api/equipas', undefined, aparelho1)).json?.find((e) => e.propria)?.id;
+  const adversariaVitima = (await http('POST', '/api/equipas', { nome: 'Adversária' }, aparelho1)).json?.id;
+  const jogoVitima = await http('POST', '/api/jogos', { casaId: equipaVitima, foraId: adversariaVitima }, aparelho1);
+  ok(jogoVitima.status === 201, 'e um jogo seu', descricao(jogoVitima));
+  const idVitima = (await daConta(emailVitima))?.id;
+  const ativa = (id, corpo) => http('PUT', `/api/admin/utilizadores/${id}/ativa`, corpo, admin);
+
+  r = await ativa(idAdmin, { ativa: false });
+  ok(r.status === 400 && /própria conta/.test(r.texto), 'ninguém desativa a própria conta = 400', descricao(r));
+  ok((await ativa(idVitima, {})).status === 400, 'desativar sem dizer se fica ativa ou não = 400');
+  ok((await ativa(999999, { ativa: false })).status === 404, 'desativar uma conta que não existe = 404');
+  r = await ativa(idVitima, { ativa: true });
+  ok(r.status === 409, 'ativar uma conta que já está ativa = 409', descricao(r));
+
+  r = await ativa(idVitima, { ativa: false });
+  ok(r.status === 204, 'desativar a conta = 204', descricao(r));
+  for (const [i, aparelho] of [aparelho1, aparelho2].entries()) {
+    const sessao = await http('GET', '/api/conta', undefined, aparelho);
+    ok(sessao.status === 401, `a sessão do aparelho ${i + 1} termina logo (401)`, descricao(sessao));
+  }
+  const entrarDesativada = await http('POST', '/api/conta/entrar', { email: emailVitima, palavraPasse: SENHA }, new Sessao('desativada'));
+  ok(entrarDesativada.status === 403 && entrarDesativada.json?.codigo === 'conta_desativada' && entrarDesativada.setCookie.length === 0 && /desativada/.test(entrarDesativada.json?.erro ?? ''),
+    'entrar numa conta desativada = 403 com o código conta_desativada (e sem cookie)', descricao(entrarDesativada));
+  const erradaDesativada = await http('POST', '/api/conta/entrar', { email: emailVitima, palavraPasse: 'errada-errada-1' }, new Sessao('desativada'));
+  ok(erradaDesativada.status === 401 && erradaDesativada.json?.codigo === undefined, 'com a palavra-passe errada continua a ser o 401 de sempre (não revela a conta)', descricao(erradaDesativada));
+  const desativada = await daConta(emailVitima);
+  ok(desativada?.estado === 'desativado' && desativada.jogos === 1 && !!desativada.equipa, 'a lista mostra a conta desativada, com os dados que tinha (equipa e jogo)', JSON.stringify(desativada));
+  ok((await ativa(idVitima, { ativa: false })).status === 409, 'desativar outra vez = 409');
+  r = await papel(idVitima, { papel: 'admin' });
+  ok(r.status === 409, 'uma conta desativada não pode ser admin = 409', descricao(r));
+  r = await http('POST', `/api/admin/utilizadores/${idVitima}/repor-palavra-passe`, undefined, admin);
+  ok(r.status === 409 && /desativada/.test(r.texto), 'repor a palavra-passe de uma conta desativada = 409', descricao(r));
+  ok((await http('POST', '/api/conta/esqueci-palavra-passe', { email: emailVitima }, anonima)).status === 204, 'pedir a recuperação de uma conta desativada = 204 (responde igual)');
+  await esperar(400);
+  ok((await mensagensPara(emailVitima)).length === 1, 'mas não envia nenhum email (só o de confirmar a conta)');
+
+  r = await ativa(idVitima, { ativa: true });
+  ok(r.status === 204, 'voltar a ativar a conta = 204', descricao(r));
+  ok((await ativa(idVitima, { ativa: true })).status === 409, 'ativar outra vez = 409');
+  const voltou = await http('POST', '/api/conta/entrar', { email: emailVitima, palavraPasse: SENHA }, aparelho1);
+  ok(voltou.status === 200 && voltou.json?.admin === false, 'a conta volta a entrar com a mesma palavra-passe', descricao(voltou));
+  ok((await http('GET', '/api/jogos', undefined, aparelho1)).json?.some((j) => j.id === jogoVitima.json?.id), 'e continua a ter o jogo');
+  ok((await daConta(emailVitima))?.estado === 'ativo', 'a lista volta a mostrá-la como ativa');
+
+  // ---- Repor a palavra-passe: o admin só envia a ligação, nunca vê nem escolhe a palavra-passe
+  r = await http('POST', `/api/admin/utilizadores/${idVitima}/repor-palavra-passe`, undefined, admin);
+  ok(r.status === 204 && r.texto === '', 'repor a palavra-passe = 204 (sem nada para o admin ver)', descricao(r));
+  ok((await http('POST', '/api/admin/utilizadores/999999/repor-palavra-passe', undefined, admin)).status === 404, 'repor a palavra-passe de uma conta que não existe = 404');
+  const tokenRepor = await ultimoToken(emailVitima, 2, 'redefinir');
+  const mensagensVitima = await mensagensPara(emailVitima);
+  const textoRepor = mensagensVitima[0] ? (await lerMensagem(mensagensVitima[0].ID)).Text : '';
+  ok(!!tokenRepor && textoRepor.includes(`${URL_PUBLICO}/redefinir.html?t=${tokenRepor}`) && textoRepor.includes('Olá Desativar,'),
+    'a conta recebe o email com a ligação para escolher a palavra-passe nova', textoRepor.slice(0, 160));
+  const NOVA = 'palavra-passe-nova-admin-9';
+  ok((await http('POST', '/api/conta/redefinir-palavra-passe', { token: tokenRepor, palavraPasse: NOVA }, anonima)).status === 204, 'a ligação serve para escolher a palavra-passe nova');
+  ok((await http('GET', '/api/conta', undefined, aparelho1)).status === 401, 'e as sessões abertas terminam');
+  ok((await http('POST', '/api/conta/entrar', { email: emailVitima, palavraPasse: SENHA }, new Sessao('antiga'))).status === 401, 'a palavra-passe antiga já não entra');
+  ok((await http('POST', '/api/conta/entrar', { email: emailVitima, palavraPasse: NOVA }, new Sessao('nova'))).status === 200, 'a nova entra');
+
+  // ---- Emails: como estão configurados e um email de teste para o próprio admin
+  r = await http('GET', '/api/admin/email', undefined, admin);
+  ok(r.status === 200 && /no-store/.test(r.cabecalhos.get('cache-control') ?? ''), 'GET email = 200 (fora da cache)', descricao(r));
+  ok(r.json?.modo === 'teste' && r.json.host === 'localhost' && r.json.porta === 1025 && r.json.urlPublicoLocal === true && r.json.temUtilizador === false,
+    'o estado diz que os emails vão para a caixa de teste (localhost:1025) e que as ligações apontam para localhost', JSON.stringify(r.json));
+  ok(JSON.stringify(Object.keys(r.json ?? {}).sort()) === '["de","host","modo","porta","temUtilizador","urlPublico","urlPublicoLocal","usaSsl"]', 'só traz o que a página precisa');
+  ok(!/senha|password|segredo/i.test(r.texto), 'e nunca leva a senha do servidor');
+  const antesTeste = (await mensagensPara(emailAdmin)).length;
+  r = await http('POST', '/api/admin/email/testar', undefined, admin);
+  ok(r.status === 204 && r.texto === '', 'POST email/testar = 204', descricao(r));
+  let recebido = null;
+  ok(await (async () => { for (let i = 0; i < 80; i++) { const m = await mensagensPara(emailAdmin); if (m.length > antesTeste) { recebido = m[0]; return true; } await esperar(100); } return false; })(), 'o email de teste chega ao próprio admin');
+  const textoTeste = recebido ? (await lerMensagem(recebido.ID)).Text : '';
+  ok(recebido?.Subject === 'Email de teste do Scouting de Andebol' && textoTeste.includes('Olá Admin Teste,') && /funcionar/.test(textoTeste), 'com o assunto e o texto certos', `${recebido?.Subject} / ${textoTeste.slice(0, 80)}`);
+  const estados = [];
+  for (let i = 0; i < 4; i++) estados.push((await http('POST', '/api/admin/email/testar', undefined, admin)).status);
+  ok(estados.includes(429) && estados[0] === 204, 'pedir emails de teste sem parar é travado (429)', estados.join(','));
+
+  // ---- Eliminar uma conta: apaga-a com tudo o que é dela, e só com o email dela escrito
+  const emailAEliminar = `eliminar-${sufixo}@exemplo.pt`;
+  await novaConta('Eliminar', emailAEliminar);
+  const dela = new Sessao('conta a eliminar');
+  ok((await http('POST', '/api/conta/entrar', { email: emailAEliminar, palavraPasse: SENHA }, dela)).status === 200, 'a conta a eliminar entra');
+  const equipaDela = (await http('GET', '/api/equipas', undefined, dela)).json?.find((x) => x.propria)?.id;
+  const adversariaDela = (await http('POST', '/api/equipas', { nome: 'Adversária da eliminada' }, dela)).json?.id;
+  const jogadoraDela = (await http('POST', `/api/equipas/${equipaDela}/jogadores`, { numero: 8, nome: 'Jogadora Oito', posicao: 'LE' }, dela)).json?.id;
+  const jogoDela = (await http('POST', '/api/jogos', { casaId: equipaDela, foraId: adversariaDela }, dela)).json?.id;
+  const eventoDela = await http('POST', `/api/jogos/${jogoDela}/eventos`, { tipoEvento: 'DOIS_MINUTOS', equipaId: equipaDela, jogadorId: jogadoraDela, parte: 1, segundoJogo: 100 }, dela);
+  ok(equipaDela > 0 && adversariaDela > 0 && jogadoraDela > 0 && jogoDela > 0 && eventoDela.status === 201, 'a conta tem equipas, uma jogadora, um jogo e um evento', `${equipaDela} ${adversariaDela} ${jogadoraDela} ${jogoDela} ${eventoDela.status}`);
+  const idEliminar = (await daConta(emailAEliminar))?.id;
+  const contasAntes = (await utilizadores()).length;
+  const eliminar = (id, corpo) => http('POST', `/api/admin/utilizadores/${id}/eliminar`, corpo, admin);
+
+  r = await eliminar(idAdmin, { email: emailAdmin });
+  ok(r.status === 400 && /própria conta/.test(r.texto), 'ninguém elimina a própria conta = 400', descricao(r));
+  ok((await eliminar(999999, { email: 'x@exemplo.pt' })).status === 404, 'eliminar uma conta que não existe = 404');
+  r = await eliminar(idEliminar, {});
+  ok(r.status === 400 && /email/.test(r.texto), 'eliminar sem escrever o email = 400', descricao(r));
+  r = await eliminar(idEliminar, { email: 'outra-pessoa@exemplo.pt' });
+  ok(r.status === 400 && /email/.test(r.texto), 'eliminar com o email de outra conta = 400', descricao(r));
+  ok((await daConta(emailAEliminar)) !== undefined && (await http('GET', '/api/conta', undefined, dela)).status === 200
+    && (await http('GET', '/api/jogos', undefined, dela)).json?.some((j) => j.id === jogoDela), 'e a conta, a sessão e o jogo ficam como estavam');
+  ok((await papel(idEliminar, { papel: 'admin' })).status === 204, 'tornar a conta admin = 204');
+  r = await eliminar(idEliminar, { email: emailAEliminar });
+  ok(r.status === 409 && /admin/.test(r.texto), 'uma conta de admin não se elimina = 409', descricao(r));
+  ok((await daConta(emailAEliminar)) !== undefined, 'e continua na lista');
+  ok((await papel(idEliminar, { papel: 'normal' })).status === 204, 'tirar-lhe o papel de admin = 204');
+
+  r = await eliminar(idEliminar, { email: `  ${emailAEliminar.toUpperCase()} ` });
+  ok(r.status === 204 && r.texto === '', 'eliminar com o email certo (sem ligar a maiúsculas nem espaços) = 204', descricao(r));
+  ok((await daConta(emailAEliminar)) === undefined && (await utilizadores()).length === contasAntes - 1, 'a conta sai da lista');
+  ok((await http('POST', '/api/conta/entrar', { email: emailAEliminar, palavraPasse: SENHA }, new Sessao('eliminada'))).status === 401, 'já não entra');
+  ok((await http('GET', '/api/conta', undefined, dela)).status === 401, 'e a sessão que tinha aberta deixa de servir');
+  ok((await http('GET', `/api/admin/jogos/${jogoDela}`, undefined, admin)).status === 404
+    && !(await http('GET', '/api/admin/jogos', undefined, admin)).json?.some((j) => j.id === jogoDela), 'o jogo dela também saiu (com os eventos)');
+  ok((await eliminar(idEliminar, { email: emailAEliminar })).status === 404, 'eliminar outra vez = 404');
+  ok((await daConta(emailPrincipal))?.jogos > 0 && (await http('GET', '/api/jogos', undefined, principal)).json?.length > 0, 'as outras contas ficam com os seus jogos');
+  r = await http('POST', '/api/conta/registar', { nome: 'Eliminar', equipa: `Eliminar FC ${sufixo}`, email: emailAEliminar, palavraPasse: SENHA }, anonima);
+  ok(r.status === 201, 'o email fica livre: dá para registar uma conta nova com ele', descricao(r));
+
+  // ---- Editar o nome e o email de uma conta (e o último acesso)
+  const emailEditar = `editar-${sufixo}@exemplo.pt`;
+  const emailEditado = `editado-${sufixo}@exemplo.pt`;
+  await novaConta('Editar', emailEditar);
+  const editada = new Sessao('conta a editar');
+  ok((await daConta(emailEditar))?.ultimoAcessoEm === null, 'uma conta que ainda não usou a app não tem último acesso');
+  ok((await http('POST', '/api/conta/entrar', { email: emailEditar, palavraPasse: SENHA }, editada)).status === 200, 'a conta a editar entra');
+  ok((await http('GET', '/api/conta', undefined, editada)).status === 200, 'e usa a app');
+  const acessoEditar = (await daConta(emailEditar))?.ultimoAcessoEm;
+  ok(typeof acessoEditar === 'string' && Math.abs(Date.now() - Date.parse(acessoEditar)) < 120000, 'a lista mostra agora o último acesso dela (há menos de 2 minutos)', acessoEditar);
+  ok((await daConta(emailPorConfirmar))?.ultimoAcessoEm === null, 'e quem nunca entrou continua sem último acesso');
+  const idEditar = (await daConta(emailEditar))?.id;
+  const editar = (id, corpo, sessao = admin) => http('PUT', `/api/admin/utilizadores/${id}`, corpo, sessao);
+
+  r = await editar(idAdmin, { nome: 'Outro Nome', email: emailAdmin });
+  ok(r.status === 400 && /própria conta/.test(r.texto), 'ninguém edita a própria conta = 400', descricao(r));
+  ok((await editar(999999, { nome: 'Alguém', email: 'alguem@exemplo.pt' })).status === 404, 'editar uma conta que não existe = 404');
+  for (const [nome, corpo, parte] of [
+    ['sem nome', { nome: '   ', email: emailEditar }, /nome/i], ['com um nome enorme', { nome: 'x'.repeat(81), email: emailEditar }, /80/],
+    ['sem email', { nome: 'Editar', email: '' }, /email/i], ['com um email que não é válido', { nome: 'Editar', email: 'sem-arroba' }, /email/i],
+    ['sem corpo', {}, /nome/i],
+  ]) {
+    r = await editar(idEditar, corpo);
+    ok(r.status === 400 && parte.test(r.json?.erro ?? ''), `editar ${nome} = 400`, descricao(r));
+  }
+  r = await editar(idEditar, { nome: ' Editar ', email: emailEditar.toUpperCase() });
+  ok(r.status === 400 && /nada/.test(r.texto), 'editar sem mudar nada (espaços e maiúsculas não contam) = 400', descricao(r));
+  r = await editar(idEditar, { nome: 'Editar', email: emailSegunda });
+  ok(r.status === 409 && /Já existe/.test(r.texto), 'editar para o email de outra conta = 409', descricao(r));
+  ok((await papel(idEditar, { papel: 'admin' })).status === 204, 'tornar a conta admin = 204');
+  r = await editar(idEditar, { nome: 'Editar Admin', email: emailEditar });
+  ok(r.status === 409 && /admin/.test(r.texto), 'uma conta de admin não se edita = 409', descricao(r));
+  ok((await papel(idEditar, { papel: 'normal' })).status === 204, 'tirar-lhe o papel de admin = 204');
+  ok((await daConta(emailEditar))?.nome === 'Editar' && (await http('GET', '/api/conta', undefined, editada)).status === 200, 'e nada disto mudou a conta nem a sessão dela');
+  ok((await mensagensPara(emailEditar)).length === 1, 'nem enviou emails (só o de confirmar a conta)');
+
+  r = await editar(idEditar, { nome: ' Editar Novo ', email: emailEditar });
+  ok(r.status === 200 && r.json?.emailMudou === false && r.json?.emailEnviado === false, 'mudar só o nome = 200 (o email não mudou)', descricao(r));
+  const aposNome = await daConta(emailEditar);
+  ok(aposNome?.nome === 'Editar Novo' && aposNome.estado === 'ativo', 'o nome muda (sem espaços nas pontas) e a conta continua ativa', JSON.stringify(aposNome));
+  ok((await http('GET', '/api/conta', undefined, editada)).json?.nome === 'Editar Novo', 'a sessão dela continua a servir, já com o nome novo');
+  ok((await mensagensPara(emailEditar)).length === 1, 'e não envia nenhum email');
+
+  r = await editar(idEditar, { nome: 'Editar Novo', email: `  ${emailEditado.toUpperCase()} ` });
+  ok(r.status === 200 && r.json?.emailMudou === true && r.json?.emailEnviado === true, 'mudar o email = 200 (e o email com a ligação saiu)', descricao(r));
+  const aposEmail = await daConta(emailEditado);
+  ok(aposEmail?.id === idEditar && aposEmail.estado === 'por_confirmar' && (await daConta(emailEditar)) === undefined, 'a conta passa a ter o email novo (em minúsculas) e fica por confirmar', JSON.stringify(aposEmail));
+  ok((await http('GET', '/api/conta', undefined, editada)).status === 401, 'a sessão que tinha deixa de servir');
+  ok((await http('POST', '/api/conta/entrar', { email: emailEditar, palavraPasse: SENHA }, new Sessao('email antigo'))).status === 401, 'o email antigo já não entra');
+  r = await http('POST', '/api/conta/entrar', { email: emailEditado, palavraPasse: SENHA }, new Sessao('por confirmar'));
+  ok(r.status === 403 && r.json?.codigo === 'email_por_confirmar', 'o email novo ainda não entra: falta confirmar', descricao(r));
+  ok((await mensagensPara(emailEditado)).length === 1 && (await mensagensPara(emailEditar)).length === 1, 'o email de confirmação foi para o endereço novo (e nenhum novo para o antigo)');
+  ok((await http('POST', '/api/conta/confirmar-email', { token: await ultimoToken(emailEditado) }, anonima)).status === 204, 'a pessoa confirma o email novo');
+  ok((await http('POST', '/api/conta/entrar', { email: emailEditado, palavraPasse: SENHA }, new Sessao('confirmada'))).status === 200, 'e entra com ele');
+
+  // ---- Jogos de todas as contas
+  const equipaSegundaId = (await http('GET', '/api/equipas', undefined, segunda)).json?.find((e) => e.propria)?.id;
+  const adversaria = (await http('POST', '/api/equipas', { nome: `Adversária Admin ${sufixo}` }, segunda)).json?.id;
+  const jog = async (equipaId, numero, nome, posicao) => (await http('POST', `/api/equipas/${equipaId}/jogadores`, { numero, nome, posicao }, segunda)).json?.id;
+  const lateral1 = await jog(equipaSegundaId, 71, 'Rui Admin', 'LE');
+  const lateral2 = await jog(equipaSegundaId, 72, 'Tiago Admin', 'PE');
+  const guardaRedes = await jog(adversaria, 1, 'Gil Admin', 'GR');
+  const lateralAdv = await jog(adversaria, 5, 'Nuno Admin', 'LE');
+  const jogoAdmin = (await http('POST', '/api/jogos', { casaId: equipaSegundaId, foraId: adversaria, local: 'Pavilhão Admin' }, segunda)).json?.id;
+  ok(jogoAdmin > 0 && lateral1 > 0 && lateral2 > 0 && guardaRedes > 0 && lateralAdv > 0, 'a segunda conta cria um jogo com jogadores', `${jogoAdmin} ${lateral1} ${lateral2} ${guardaRedes} ${lateralAdv}`);
+  const remate = { tipoEvento: 'REMATE', equipaId: equipaSegundaId, jogadorId: lateral1, guardaRedesId: guardaRedes, resultado: 'FORA', situacao: 'POSICIONAL', x: 50, y: 40, parte: 1, segundoJogo: 120 };
+  const doisMin = { tipoEvento: 'DOIS_MINUTOS', equipaId: adversaria, jogadorId: lateralAdv, parte: 2, segundoJogo: 2100 };
+  const idRemate = (await http('POST', `/api/jogos/${jogoAdmin}/eventos`, remate, segunda)).json?.id;
+  const idDois = (await http('POST', `/api/jogos/${jogoAdmin}/eventos`, doisMin, segunda)).json?.id;
+  ok(idRemate > 0 && idDois > 0, 'com dois eventos', `${idRemate} ${idDois}`);
+
+  const respostaJogos = await http('GET', '/api/admin/jogos', undefined, admin);
+  const jogos = respostaJogos.json;
+  ok(respostaJogos.status === 200 && Array.isArray(jogos) && jogos.length > 0, 'GET jogos = 200', descricao(respostaJogos));
+  ok(jogos?.every((j) => JSON.stringify(Object.keys(j).sort()) === '["casaNome","dataHora","donoId","donoNome","eventos","foraNome","golosCasa","golosFora","id","local","terminadoEm"]'),
+    'cada jogo traz equipas, conta dona, golos, número de eventos, data e local', JSON.stringify(jogos?.[0]));
+  const j2 = jogos?.find((j) => j.id === 2);
+  const j2Dono = (await http('GET', '/api/jogos')).json?.find((j) => j.id === 2);
+  ok(j2?.donoNome === `Principal ${sufixo}` && j2.eventos > 0 && j2Dono && j2.golosCasa === j2Dono.golosCasa && j2.golosFora === j2Dono.golosFora,
+    'o jogo 2 mostra a conta dona e os mesmos golos que o dono vê', JSON.stringify(j2));
+  const jAdmin = jogos?.find((j) => j.id === jogoAdmin);
+  ok(jAdmin?.donoNome === `Segunda ${sufixo}` && jAdmin.local === 'Pavilhão Admin' && jAdmin.eventos === 2 && jAdmin.golosCasa === 0 && jAdmin.golosFora === 0, 'e o jogo da segunda conta aparece com a sua conta', JSON.stringify(jAdmin));
+  ok(new Set(jogos?.map((j) => j.donoNome)).size >= 2, 'há jogos de várias contas na mesma lista');
+  ok(jogos?.every((j, i) => i === 0 || Date.parse(jogos[i - 1].dataHora) >= Date.parse(j.dataHora)), 'por ordem: o mais recente primeiro');
+
+  // ---- Eventos de um jogo que não é do admin: ver, corrigir e apagar
+  const base = `/api/admin/jogos/${jogoAdmin}`;
+  const detalheAdmin = await http('GET', base, undefined, admin);
+  ok(detalheAdmin.status === 200 && detalheAdmin.json?.id === jogoAdmin && detalheAdmin.json.donoNome === `Segunda ${sufixo}` && detalheAdmin.json.casaId === equipaSegundaId
+    && detalheAdmin.json.jogadores?.length >= 4 && typeof detalheAdmin.json.codigo === 'string' && detalheAdmin.json.codigo.length > 0, 'GET jogo: equipas, jogadores, código e nome da conta dona', descricao(detalheAdmin));
+  ok((await http('GET', '/api/admin/jogos/99999', undefined, admin)).status === 404, 'jogo que não existe = 404');
+  ok((await http('GET', '/api/admin/jogos/99999/eventos', undefined, admin)).status === 404, 'eventos de um jogo que não existe = 404');
+  const eventosDoAdmin = await http('GET', `${base}/eventos`, undefined, admin);
+  const eventosDoDono = await http('GET', `/api/jogos/${jogoAdmin}/eventos`, undefined, segunda);
+  ok(eventosDoAdmin.status === 200 && eventosDoAdmin.texto === eventosDoDono.texto && eventosDoAdmin.json?.length === 2, 'o admin vê os mesmos eventos que o dono', descricao(eventosDoAdmin));
+  ok((await http('GET', `/api/jogos/${jogoAdmin}/eventos`, undefined, principal)).status === 404, 'outra conta normal continua a não ver o jogo (404)');
+  ok((await http('GET', `/api/jogos/${jogoAdmin}/eventos`, undefined, admin)).status === 404, 'e o admin também não o vê pelas rotas normais: a administração tem as suas rotas');
+
+  const verEventos = async () => (await http('GET', `/api/jogos/${jogoAdmin}/eventos`, undefined, segunda)).json;
+  const golosCasa = async () => (await http('GET', `/api/jogos/${jogoAdmin}/estatisticas`, undefined, segunda)).json?.equipas?.find((e) => e.equipaId === equipaSegundaId)?.golos;
+  const corrigido = { ...remate, resultado: 'GOLO', jogadorId: lateral2, x: 40.5, y: 22, balizaX: 80, balizaY: 15, segundoJogo: 185, sistemaDefensivo: '6_0' };
+  ok((await golosCasa()) === 0, 'antes da correção a casa não tem golos');
+
+  // O que a API recusa (as mesmas regras do dono): nada muda
+  const antes = JSON.stringify(await verEventos());
+  r = await http('PUT', `${base}/eventos/${idRemate}`, { ...remate, jogadorId: lateralAdv }, admin);
+  ok(r.status === 400 && /não pertence à equipa/.test(r.texto), 'corrigir com um jogador da outra equipa = 400', descricao(r));
+  r = await http('PUT', `${base}/eventos/${idRemate}`, { ...remate, tipoEvento: 'NAO_EXISTE' }, admin);
+  ok(r.status === 400 && /não existe/.test(r.texto), 'corrigir com um tipo que não existe = 400', descricao(r));
+  ok(JSON.stringify(await verEventos()) === antes, 'e os eventos ficam como estavam');
+  ok((await http('PUT', `${base}/eventos/99999999`, remate, admin)).status === 404, 'corrigir um evento que não existe = 404');
+  ok((await http('PUT', '/api/admin/jogos/99999/eventos/1', remate, admin)).status === 404, 'corrigir num jogo que não existe = 404');
+  ok((await http('PUT', `/api/admin/jogos/2/eventos/${idRemate}`, remate, admin)).status === 404, 'um evento só se corrige dentro do seu jogo (404)');
+  ok((await http('DELETE', `/api/admin/jogos/2/eventos/${idRemate}`, undefined, admin)).status === 404, 'nem se apaga noutro jogo (404)');
+  ok(JSON.stringify(await verEventos()) === antes, 'sem registo de nada disto: os eventos continuam iguais');
+
+  // Corrigir: o remate fora passa a golo de outro jogador, e quem tem o dashboard aberto recebe os números novos
+  const donoHub = ligarHub(segunda);
+  const recebidos = [];
+  donoHub.on('EstatisticasAtualizadas', (estado) => recebidos.push(estado));
+  await donoHub.start();
+  await donoHub.invoke('EntrarNoJogo', jogoAdmin, null);
+  r = await http('PUT', `${base}/eventos/${idRemate}`, corrigido, admin);
+  ok(r.status === 204, 'o admin corrige o remate de outra conta = 204', descricao(r));
+  const e = (await verEventos()).find((x) => x.id === idRemate);
+  ok(e?.resultado === 'GOLO' && e.jogadorId === lateral2 && Number(e.x) === 40.5 && Number(e.balizaX) === 80 && e.sistemaDefensivo === '6_0' && e.segundoJogo === 185, 'o dono vê o remate corrigido', JSON.stringify(e));
+  ok((await golosCasa()) === 1, 'e as estatísticas contam o golo');
+  ok(await ate(() => recebidos.at(-1)?.equipas?.find((q) => q.equipaId === equipaSegundaId)?.golos === 1), 'o dashboard aberto do dono recebe o golo em direto');
+  ok((await http('GET', '/api/admin/jogos', undefined, admin)).json?.find((j) => j.id === jogoAdmin)?.golosCasa === 1, 'e a lista de jogos da administração também');
+  r = await http('PUT', `${base}/eventos/${idRemate}`, { ...corrigido, resultado: 'POSTE', balizaX: null, balizaY: null, sistemaDefensivo: null }, admin);
+  ok(r.status === 204 && (await golosCasa()) === 0, 'corrigir outra vez (de golo para poste) tira o golo');
+  await donoHub.stop();
+
+  // Apagar
+  ok((await http('DELETE', `${base}/eventos/${idDois}`, undefined, admin)).status === 204 && (await verEventos()).length === 1, 'o admin apaga um evento = 204 (e sai da lista do dono)');
+  ok((await http('DELETE', `${base}/eventos/${idDois}`, undefined, admin)).status === 404, 'apagar outra vez = 404');
+  ok((await http('DELETE', '/api/admin/jogos/99999/eventos/1', undefined, admin)).status === 404, 'apagar num jogo que não existe = 404');
+
+
+  // ---- Cópia de segurança (JSON) de uma conta e de um jogo
+  const exportarConta = (id, sessao = admin) => http('GET', `/api/admin/utilizadores/${id}/exportar`, undefined, sessao);
+  r = await exportarConta(idSegunda);
+  const disposicaoConta = r.cabecalhos.get('content-disposition') ?? '';
+  ok(r.status === 200 && /application\/json/.test(r.cabecalhos.get('content-type') ?? '') && /no-store/.test(r.cabecalhos.get('cache-control') ?? ''), 'GET exportar conta = 200, em JSON e fora da cache', descricao(r));
+  ok(/attachment/.test(disposicaoConta) && new RegExp(`conta-${idSegunda}-segunda-[a-z0-9-]+-\\d{8}-\\d{4}\\.json`).test(disposicaoConta), 'e descarrega-se como ficheiro conta-<id>-<email>-<data>.json', disposicaoConta);
+  const copiaConta = r.json;
+  ok(copiaConta?.tipo === 'conta' && copiaConta.versao === 1 && typeof copiaConta.exportado_em === 'string' && copiaConta.conta?.email === emailSegunda, 'o ficheiro diz o que é, a versão, quando foi feito e de que conta', JSON.stringify(Object.keys(copiaConta ?? {})));
+  ok(!/palavra_passe/.test(r.texto) && !('palavra_passe_hash' in (copiaConta?.conta ?? {})), 'e a palavra-passe (o hash) nunca sai');
+  ok(copiaConta?.equipas?.some((e) => e.id === equipaSegundaId) && copiaConta.equipas.some((e) => e.id === adversaria), 'traz as equipas da conta');
+  ok(copiaConta?.jogadores?.length >= 4 && copiaConta.jogadores.some((x) => x.id === lateral1), 'e os jogadores');
+  ok(copiaConta?.jogos?.some((j) => j.id === jogoAdmin) && copiaConta.eventos?.filter((e) => e.jogo_id === jogoAdmin).length === (await verEventos()).length, 'e os jogos com os eventos (os mesmos que o dono vê)');
+  ok(Array.isArray(copiaConta?.convocados) && Array.isArray(copiaConta?.relogios) && Array.isArray(copiaConta?.escudos), 'e a convocatória, os relógios e os escudos (mesmo vazios, como listas)');
+  ok(!copiaConta?.equipas?.some((e) => e.dono_id !== null && e.dono_id !== idSegunda), 'sem equipas nem jogos de outras contas');
+  ok((await exportarConta(999999)).status === 404, 'exportar uma conta que não existe = 404');
+  r = await exportarConta(idAdmin);
+  ok(r.status === 200 && r.json?.conta?.email === emailAdmin, 'um admin também se exporta');
+
+  const jogoApagar = (await http('POST', '/api/jogos', { casaId: equipaSegundaId, foraId: adversaria, local: 'Pavilhão Apagar' }, segunda)).json?.id;
+  ok(jogoApagar > 0 && (await http('POST', `/api/jogos/${jogoApagar}/eventos`, remate, segunda)).status === 201, 'a segunda conta cria mais um jogo, com um evento', `${jogoApagar}`);
+  const daLista = async (id) => (await http('GET', '/api/admin/jogos', undefined, admin)).json?.find((j) => j.id === id);
+  r = await http('GET', `/api/admin/jogos/${jogoApagar}/exportar`, undefined, admin);
+  const disposicaoJogo = r.cabecalhos.get('content-disposition') ?? '';
+  ok(r.status === 200 && /application\/json/.test(r.cabecalhos.get('content-type') ?? '') && /no-store/.test(r.cabecalhos.get('cache-control') ?? ''), 'GET exportar jogo = 200, em JSON e fora da cache', descricao(r));
+  ok(new RegExp(`attachment.*jogo-${jogoApagar}-[a-z0-9-]+-vs-adversaria-admin-[a-z0-9-]+-\\d{8}-\\d{4}\\.json`).test(disposicaoJogo), 'e o nome do ficheiro tem o id e as duas equipas', disposicaoJogo);
+  ok(r.json?.tipo === 'jogo' && r.json.jogo?.id === jogoApagar && r.json.equipas?.length === 2 && r.json.jogadores?.length >= 4 && r.json.eventos?.length === 1,
+    'traz o jogo, as duas equipas, os jogadores e o evento', JSON.stringify(Object.keys(r.json ?? {})));
+  ok((await http('GET', '/api/admin/jogos/99999/exportar', undefined, admin)).status === 404, 'exportar um jogo que não existe = 404');
+
+  // ---- Terminar, reabrir e apagar o jogo de outra conta
+  const terminar = (id, corpo, sessao = admin) => http('PUT', `/api/admin/jogos/${id}/terminado`, corpo, sessao);
+  ok((await terminar(jogoApagar, {})).status === 400, 'terminar sem dizer se termina ou reabre = 400');
+  ok((await terminar(99999, { terminado: true })).status === 404, 'terminar um jogo que não existe = 404');
+  ok((await daLista(jogoApagar))?.terminadoEm === null, 'o jogo começa por terminar');
+  r = await terminar(jogoApagar, { terminado: true });
+  ok(r.status === 204 && r.texto === '', 'o admin termina o jogo = 204', descricao(r));
+  ok(typeof (await daLista(jogoApagar))?.terminadoEm === 'string', 'e a lista mostra-o terminado');
+  r = await terminar(jogoApagar, { terminado: true });
+  ok(r.status === 409 && /já estava terminado/.test(r.texto), 'terminar um jogo já terminado = 409', descricao(r));
+  r = await terminar(jogoApagar, { terminado: false });
+  ok(r.status === 204 && (await daLista(jogoApagar))?.terminadoEm === null, 'reabrir = 204 (e volta a ficar por terminar)', descricao(r));
+  r = await terminar(jogoApagar, { terminado: false });
+  ok(r.status === 409 && /a decorrer/.test(r.texto), 'reabrir um jogo que já está a decorrer = 409', descricao(r));
+
+  r = await http('DELETE', '/api/admin/jogos/99999', undefined, admin);
+  ok(r.status === 404, 'apagar um jogo que não existe = 404', descricao(r));
+  ok((await daLista(jogoApagar)) !== undefined, 'e nada foi apagado');
+  r = await http('DELETE', `/api/admin/jogos/${jogoApagar}`, undefined, admin);
+  ok(r.status === 204 && r.texto === '', 'o admin apaga o jogo = 204', descricao(r));
+  ok((await daLista(jogoApagar)) === undefined && (await http('GET', `/api/admin/jogos/${jogoApagar}`, undefined, admin)).status === 404, 'o jogo sai da lista');
+  ok(!(await http('GET', '/api/jogos', undefined, segunda)).json?.some((j) => j.id === jogoApagar), 'e a conta dona também já não o tem');
+  ok((await http('GET', '/api/equipas', undefined, segunda)).json?.some((e) => e.id === equipaSegundaId) && (await verEventos()).length === 1, 'mas as equipas e o outro jogo (com o seu evento) ficam');
+  ok((await http('DELETE', `/api/admin/jogos/${jogoApagar}`, undefined, admin)).status === 404, 'apagar outra vez = 404');
+
+  // ---- Registo de alterações
+  const respostaRegisto = await http('GET', '/api/admin/registo', undefined, admin);
+  const registo = respostaRegisto.json;
+  ok(respostaRegisto.status === 200 && Array.isArray(registo) && /no-store/.test(respostaRegisto.cabecalhos.get('cache-control') ?? ''), 'GET registo = 200 (fora da cache)', descricao(respostaRegisto));
+  ok(registo?.every((l) => JSON.stringify(Object.keys(l).sort()) === '["acao","autorNome","detalhe","id","jogoId","quando","tipo"]'), 'cada linha traz quem, quando, o quê e o detalhe', JSON.stringify(registo?.[0]));
+  ok(registo?.every((l, i) => i === 0 || Date.parse(registo[i - 1].quando) >= Date.parse(l.quando)), 'o mais recente primeiro');
+  const linha = (acao, parte, extra = () => true) => registo?.find((l) => l.acao === acao && l.detalhe.includes(parte) && extra(l));
+  ok(linha('Papel alterado', `${emailSegunda}: Normal passou a Admin`, (l) => l.autorNome === nomeAdmin && l.tipo === 'conta'), 'o registo tem: papel dado à segunda conta, por quem');
+  ok(linha('Papel alterado', `${emailSegunda}: Admin passou a Normal`, (l) => l.autorNome === nomeAdmin), 'e o papel tirado');
+  ok(linha('Papel alterado', `${emailAdmin}: Normal passou a Admin (configuração)`, (l) => l.autorNome === 'Sistema' && l.tipo === 'conta'), 'e a promoção do email da configuração (feita pelo Sistema)');
+  ok(linha('Papel alterado', `${emailAdmin}: Admin passou a Normal`, (l) => l.autorNome === `Segunda ${sufixo}`), 'e o admin que tirou o papel a outro');
+  ok(linha('Conta desativada', emailVitima, (l) => l.autorNome === nomeAdmin && l.tipo === 'conta' && l.jogoId === null), 'a conta desativada');
+  ok(linha('Conta ativada', emailVitima, (l) => l.autorNome === nomeAdmin), 'a conta ativada');
+  ok(linha('Ligação para repor a palavra-passe enviada', emailVitima, (l) => l.autorNome === nomeAdmin), 'a ligação para repor a palavra-passe');
+  const eliminadaNoRegisto = linha('Conta eliminada', emailAEliminar, (l) => l.autorNome === nomeAdmin && l.tipo === 'conta' && l.jogoId === null);
+  ok(!!eliminadaNoRegisto && eliminadaNoRegisto.detalhe.includes('(Eliminar)') && eliminadaNoRegisto.detalhe.includes('2 equipas, 1 jogador e 1 jogo eliminados'),
+    'a conta eliminada fica no registo, com quem era e o que saiu com ela', eliminadaNoRegisto?.detalhe);
+  ok(!registo?.some((l) => l.acao === 'Conta eliminada' && !l.detalhe.includes(emailAEliminar)), 'e só há essa conta eliminada (as recusadas não deixam linha)');
+  const corrigida = linha('Evento corrigido', `conta Segunda ${sufixo}`, (l) => l.jogoId === jogoAdmin && l.detalhe.includes('resultado de Fora para Golo'));
+  ok(!!corrigida && corrigida.tipo === 'evento' && corrigida.autorNome === nomeAdmin && corrigida.detalhe.includes('jogador de #71 Rui Admin para #72 Tiago Admin')
+    && corrigida.detalhe.includes('tempo de 1.ª 02:00 para 1.ª 03:05') && corrigida.detalhe.includes('defesa do adversário de não indicado para 6:0'), 'a correção do evento diz o que mudou (de quê para quê)', corrigida?.detalhe);
+  ok(!!linha('Evento corrigido', 'resultado de Golo para Poste', (l) => l.jogoId === jogoAdmin), 'e cada correção tem a sua linha');
+  const apagada = linha('Evento apagado', `conta Segunda ${sufixo}`, (l) => l.jogoId === jogoAdmin);
+  ok(!!apagada && apagada.tipo === 'evento' && /2 minutos/.test(apagada.detalhe) && apagada.detalhe.includes('#5 Nuno Admin') && apagada.detalhe.includes('2.ª 35:00'), 'o evento apagado fica descrito no registo', apagada?.detalhe);
+  ok(registo?.filter((l) => l.acao === 'Evento corrigido').length === 2, 'e as correções recusadas não deixam linha (só as duas que se fizeram)');
+
+  const nomeEditado = linha('Conta editada', emailEditar, (l) => l.tipo === 'conta' && l.autorNome === nomeAdmin && l.jogoId === null && l.detalhe.includes('nome de Editar para Editar Novo'));
+  ok(!!nomeEditado && !nomeEditado.detalhe.includes('email de'), 'a edição do nome fica no registo, só com o nome', nomeEditado?.detalhe);
+  const emailEditadoNoRegisto = linha('Conta editada', emailEditar, (l) => l.detalhe.includes(`email de ${emailEditar} para ${emailEditado}`));
+  ok(!!emailEditadoNoRegisto && emailEditadoNoRegisto.detalhe.includes('volta a ficar por confirmar'), 'e a do email diz de qual para qual (e que ficou por confirmar)', emailEditadoNoRegisto?.detalhe);
+  ok(registo?.filter((l) => l.acao === 'Conta editada').length === 2, 'e as edições recusadas não deixam linha (só as duas que se fizeram)');
+  const terminada = linha('Jogo terminado', `conta Segunda ${sufixo}`, (l) => l.tipo === 'jogo' && l.jogoId === jogoApagar && l.autorNome === nomeAdmin);
+  const reaberta = linha('Jogo reaberto', `conta Segunda ${sufixo}`, (l) => l.tipo === 'jogo' && l.jogoId === jogoApagar);
+  ok(!!terminada && !!reaberta && terminada.detalhe === `${equipaSegunda} vs Adversária Admin ${sufixo} (conta Segunda ${sufixo})`, 'terminar e reabrir o jogo ficam no registo, com as equipas e a conta dona', terminada?.detalhe);
+  const jogoApagadoNoRegisto = linha('Jogo apagado', `conta Segunda ${sufixo}`, (l) => l.tipo === 'jogo' && l.jogoId === null);
+  ok(!!jogoApagadoNoRegisto && jogoApagadoNoRegisto.detalhe.includes('1 evento apagado'), 'e o jogo apagado, com quantos eventos tinha (e sem ligação para um jogo que já não existe)', jogoApagadoNoRegisto?.detalhe);
+  ok(registo?.filter((l) => l.tipo === 'jogo').length === 3, 'só há essas três linhas de jogos (as ações recusadas não deixam linha)');
+
+  const soEventos = (await http('GET', '/api/admin/registo?tipo=evento', undefined, admin)).json;
+  const soContas = (await http('GET', '/api/admin/registo?tipo=conta', undefined, admin)).json;
+  const soJogos = (await http('GET', '/api/admin/registo?tipo=jogo', undefined, admin)).json;
+  ok(soEventos?.length > 0 && soEventos.every((l) => l.tipo === 'evento') && soContas?.length > 0 && soContas.every((l) => l.tipo === 'conta') && soJogos?.length > 0 && soJogos.every((l) => l.tipo === 'jogo')
+    && soEventos.length + soContas.length + soJogos.length === registo?.length,
+    '?tipo=evento, ?tipo=conta e ?tipo=jogo separam as linhas (e juntas dão o registo todo)', `${soEventos?.length} + ${soContas?.length} + ${soJogos?.length} / ${registo?.length}`);
+  r = await http('GET', '/api/admin/registo?tipo=outro', undefined, admin);
+  ok(r.status === 400 && typeof r.json?.erro === 'string', '?tipo=outro = 400', descricao(r));
+
+  ok((await http('GET', '/api/admin/registo', undefined, segunda)).status === 403, 'no fim a segunda conta continua sem acesso ao registo (403)');
 });
 
 // ----------------------------------------------------------------------
