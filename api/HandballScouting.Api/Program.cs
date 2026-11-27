@@ -17,6 +17,8 @@ builder.Services.AddSingleton(NpgsqlDataSource.Create(ligacao));
 builder.Services.AddSingleton<SqlLoader>();
 builder.Services.AddSingleton(new LimiteTentativas(TimeProvider.System));
 builder.Services.AddSingleton(new LimiteEnvios(TimeProvider.System));
+// Limites por endereço IP nas rotas da conta (completam os limites por email). Limites__Ignorar só serve aos testes automáticos.
+builder.Services.AddSingleton(new LimitePorIp(TimeProvider.System, LimitePorIp.LerIgnorados(builder.Configuration)));
 // Envio dos emails de confirmação (SMTP). Sem Email__Host o registo funciona, mas o email não segue.
 builder.Services.AddSingleton(OpcoesEmail.Ler(builder.Configuration));
 // Quem é admin por configuração (Administracao__Emails): é assim que nasce o primeiro admin
@@ -95,6 +97,22 @@ var conta = api.MapGroup("/conta");
 static IResult Falha(ResultadoConta r) =>
     Results.Json(r.Codigo is null ? (object)new { erro = r.Erro } : new { erro = r.Erro, codigo = r.Codigo }, statusCode: r.Status);
 
+// Pedidos a mais vindos do mesmo endereço IP: 429 com o tempo de espera no Retry-After
+static IResult DemasiadosPedidos(HttpContext http, LimitePorIp ips, LimitePorIp.Grupo grupo)
+{
+    http.Response.Headers.RetryAfter = ((int)ips.Janela(grupo).TotalSeconds).ToString();
+    return Results.Json(new { erro = "Demasiados pedidos deste endereço. Espera uns minutos e tenta outra vez." }, statusCode: 429);
+}
+
+// Conta o pedido deste endereço e diz se já passou do limite (null = pode seguir)
+static IResult? TravarPorIp(HttpContext http, LimitePorIp ips, LimitePorIp.Grupo grupo)
+{
+    var ip = IpDoCliente.De(http);
+    if (ips.Bloqueado(grupo, ip)) return DemasiadosPedidos(http, ips, grupo);
+    ips.Registar(grupo, ip);
+    return null;
+}
+
 conta.MapGet("", async (HttpContext http, CancellationToken ct) =>
 {
     http.Response.Headers.CacheControl = "no-store";
@@ -103,46 +121,55 @@ conta.MapGet("", async (HttpContext http, CancellationToken ct) =>
         : Results.Json(new { erro = "Sem sessão iniciada." }, statusCode: 401);
 });
 
-conta.MapPost("/registar", async (RegistoRequest pedido, HttpContext http, ContaService contas, CancellationToken ct) =>
+conta.MapPost("/registar", async (RegistoRequest pedido, HttpContext http, ContaService contas, LimitePorIp ips, CancellationToken ct) =>
 {
     http.Response.Headers.CacheControl = "no-store";
+    if (TravarPorIp(http, ips, LimitePorIp.Grupo.Registo) is { } demasiados) return demasiados;
     var r = await contas.RegistarAsync(pedido, ct);
     if (!r.Ok) return Falha(r);
     return Results.Json(new { r.Utilizador!.Email, r.EmailEnviado }, statusCode: 201);
 });
 
-conta.MapPost("/confirmar-email", async (ConfirmarEmailRequest pedido, HttpContext http, ContaService contas, CancellationToken ct) =>
+conta.MapPost("/confirmar-email", async (ConfirmarEmailRequest pedido, HttpContext http, ContaService contas, LimitePorIp ips, CancellationToken ct) =>
 {
     http.Response.Headers.CacheControl = "no-store";
+    if (TravarPorIp(http, ips, LimitePorIp.Grupo.Link) is { } demasiados) return demasiados;
     var r = await contas.ConfirmarEmailAsync(pedido.Token, ct);
     return r.Ok ? Results.NoContent() : Falha(r);
 });
 
-conta.MapPost("/reenviar-confirmacao", async (ReenviarConfirmacaoRequest pedido, HttpContext http, ContaService contas, CancellationToken ct) =>
+conta.MapPost("/reenviar-confirmacao", async (ReenviarConfirmacaoRequest pedido, HttpContext http, ContaService contas, LimitePorIp ips, CancellationToken ct) =>
 {
     http.Response.Headers.CacheControl = "no-store";
+    if (TravarPorIp(http, ips, LimitePorIp.Grupo.PedidoDeEmail) is { } demasiados) return demasiados;
     var r = await contas.ReenviarConfirmacaoAsync(pedido.Email, ct);
     return r.Ok ? Results.NoContent() : Falha(r);
 });
 
-conta.MapPost("/esqueci-palavra-passe", async (EsqueciPalavraPasseRequest pedido, HttpContext http, ContaService contas, CancellationToken ct) =>
+conta.MapPost("/esqueci-palavra-passe", async (EsqueciPalavraPasseRequest pedido, HttpContext http, ContaService contas, LimitePorIp ips, CancellationToken ct) =>
 {
     http.Response.Headers.CacheControl = "no-store";
+    if (TravarPorIp(http, ips, LimitePorIp.Grupo.PedidoDeEmail) is { } demasiados) return demasiados;
     var r = await contas.PedirRedefinicaoAsync(pedido.Email, ct);
     return r.Ok ? Results.NoContent() : Falha(r);
 });
 
-conta.MapPost("/redefinir-palavra-passe", async (RedefinirPalavraPasseRequest pedido, HttpContext http, ContaService contas, CancellationToken ct) =>
+conta.MapPost("/redefinir-palavra-passe", async (RedefinirPalavraPasseRequest pedido, HttpContext http, ContaService contas, LimitePorIp ips, CancellationToken ct) =>
 {
     http.Response.Headers.CacheControl = "no-store";
+    if (TravarPorIp(http, ips, LimitePorIp.Grupo.Link) is { } demasiados) return demasiados;
     var r = await contas.RedefinirPalavraPasseAsync(pedido.Token, pedido.PalavraPasse, ct);
     return r.Ok ? Results.NoContent() : Falha(r);
 });
 
-conta.MapPost("/entrar", async (EntrarRequest pedido, HttpContext http, ContaService contas, CancellationToken ct) =>
+conta.MapPost("/entrar", async (EntrarRequest pedido, HttpContext http, ContaService contas, LimitePorIp ips, CancellationToken ct) =>
 {
     http.Response.Headers.CacheControl = "no-store";
+    // Só as falhas contam para o endereço, e entrar bem não as apaga: senão bastava ter uma conta para recomeçar a contagem
+    var ip = IpDoCliente.De(http);
+    if (ips.Bloqueado(LimitePorIp.Grupo.EntradaFalhada, ip)) return DemasiadosPedidos(http, ips, LimitePorIp.Grupo.EntradaFalhada);
     var r = await contas.EntrarAsync(pedido, ct);
+    if (!r.Ok && r.Status is 401 or 429) ips.Registar(LimitePorIp.Grupo.EntradaFalhada, ip);
     if (!r.Ok) return Falha(r);
     Autenticacao.DefinirCookie(http, r.Token!);
     return Results.Ok(new { r.Utilizador!.Id, r.Utilizador.Nome, r.Utilizador.Email, r.Utilizador.Admin });

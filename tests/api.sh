@@ -25,6 +25,9 @@ case "${1:-}" in
     export App__UrlPublico="${URL_PUBLICO:-http://localhost:8080}"
     # O email da conta que o teste de integração regista como admin (é assim que nasce o primeiro admin)
     export Administracao__Emails="${ADMIN_EMAIL:-admin-teste@exemplo.pt}"
+    # Limites por IP: o próprio teste (que faz centenas de pedidos da mesma máquina) fica de fora; o passo «Limites por endereço IP»
+    # fala com a API em nome de endereços inventados (X-Forwarded-For), esses sim têm limites
+    export Limites__Ignorar="127.0.0.1,::1"
     nohup dotnet "$PASTA/HandballScouting.Api.dll" >> "$RESULTADOS/api.log" 2>&1 &
     echo $! > "$PID"
     for _ in $(seq 1 60); do

@@ -377,6 +377,43 @@ await passo('Recuperação da palavra-passe', async () => {
 });
 
 // ----------------------------------------------------------------------
+// O nginx põe em X-Forwarded-For um único endereço (o do cliente). Aqui fala-se com a API diretamente, por isso cada
+// "cliente" é um endereço inventado (gama de documentação 198.51.100.0/24); o do próprio teste (127.0.0.1) fica de fora
+// dos limites por Limites__Ignorar (ver tests/api.sh), senão o resto do teste, que faz centenas de pedidos, bloqueava-se.
+await passo('Limites por endereço IP: entrar, registar e pedir emails', async () => {
+  const novoIp = () => `198.51.100.${1 + Math.floor(Math.random() * 250)}`;
+  const ips = new Set();
+  while (ips.size < 4) ips.add(novoIp());
+  const [atacante, outro, registador, pedinte] = [...ips];
+  const comIp = async (ip, caminho, corpo) => {
+    const r = await fetch(API + caminho, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': ip }, body: JSON.stringify(corpo) });
+    return { status: r.status, espera: r.headers.get('retry-after'), texto: await r.text() };
+  };
+
+  // Entrar: um email diferente a cada tentativa (não é o limite por email); 20 falhas e a 21.ª já é 429
+  const estados = [];
+  for (let i = 0; i < 21; i++) estados.push((await comIp(atacante, '/api/conta/entrar', { email: `ninguem-${sufixo}-${i}@exemplo.pt`, palavraPasse: `errada-${i}-xxxxx` })).status);
+  ok(estados.slice(0, 20).every((e) => e === 401) && estados[20] === 429, `20 falhas com emails diferentes bloqueiam o endereço: 401×20 e depois 429 (${estados})`);
+  const seguinte = await comIp(atacante, '/api/conta/entrar', { email: `ninguem-${sufixo}-x@exemplo.pt`, palavraPasse: 'errada-xxxxx' });
+  ok(seguinte.status === 429 && Number(seguinte.espera) > 0 && typeof JSON.parse(seguinte.texto).erro === 'string',
+    'o 429 traz a mensagem e quanto esperar (Retry-After)', `${seguinte.status} ${seguinte.espera} ${seguinte.texto}`);
+  ok((await comIp(outro, '/api/conta/entrar', { email: `ninguem-${sufixo}-y@exemplo.pt`, palavraPasse: 'errada-xxxxx' })).status === 401, 'outro endereço não é afetado (401 e não 429)');
+  // Escrever endereços falsos à frente não serve de nada: conta o último, que é o que o nginx pôs
+  ok((await comIp(`6.6.6.6, 7.7.7.7, ${atacante}`, '/api/conta/entrar', { email: `ninguem-${sufixo}-z@exemplo.pt`, palavraPasse: 'errada-xxxxx' })).status === 429,
+    'um X-Forwarded-For com endereços inventados à frente não contorna o limite');
+
+  // Registar: 10 pedidos por hora e por endereço (pedidos inválidos: não criam contas)
+  const registos = [];
+  for (let i = 0; i < 11; i++) registos.push((await comIp(registador, '/api/conta/registar', {})).status);
+  ok(registos.slice(0, 10).every((e) => e === 400) && registos[10] === 429, `registar: 10 pedidos passam e o 11.º é 429 (${registos})`);
+
+  // Pedir emails (confirmação e recuperação partilham o limite): 10 em 15 minutos
+  const pedidos = [];
+  for (let i = 0; i < 11; i++) pedidos.push((await comIp(pedinte, i % 2 ? '/api/conta/esqueci-palavra-passe' : '/api/conta/reenviar-confirmacao', { email: `ninguem-${sufixo}-p${i}@exemplo.pt` })).status);
+  ok(pedidos.slice(0, 10).every((e) => e === 204) && pedidos[10] === 429, `pedir emails: 10 pedidos passam e o 11.º é 429 (${pedidos})`);
+});
+
+// ----------------------------------------------------------------------
 await passo('Saúde e dados de exemplo', async () => {
   const saude = await http('GET', '/api/saude');
   ok(saude.status === 200 && saude.json?.estado === 'ok', 'GET /api/saude', descricao(saude));

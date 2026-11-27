@@ -34,6 +34,14 @@ test('a API e o hub não repetem o X-Content-Type-Options que o nginx já põe',
   }
 });
 
+test('a API recebe o IP do cliente num X-Forwarded-For só nosso (os limites por IP não se contornam com um cabeçalho inventado)', () => {
+  assert.match(conf, /map\s+\$http_cf_connecting_ip\s+\$ip_cliente\s*\{[^}]*default\s+\$http_cf_connecting_ip;[^}]*""\s+\$remote_addr;/s);
+  assert.ok(!/\$proxy_add_x_forwarded_for/.test(conf), '$proxy_add_x_forwarded_for deixa passar o que o cliente escrever');
+  for (const { nome, corpo } of locations().filter((l) => /^\/(api|hub)\//.test(l.nome))) {
+    assert.ok(/proxy_set_header\s+X-Forwarded-For\s+\$ip_cliente;/.test(corpo), `o location ${nome} não define o X-Forwarded-For com o IP do cliente`);
+  }
+});
+
 test('os cabeçalhos de segurança estão todos lá e a CSP não abre portas', () => {
   for (const nome of ['Content-Security-Policy', 'X-Frame-Options', 'X-Content-Type-Options', 'Referrer-Policy', 'Permissions-Policy', 'Strict-Transport-Security']) {
     assert.ok(new RegExp(`add_header\\s+${nome}\\s`).test(cabecalhos), `falta ${nome}`);
