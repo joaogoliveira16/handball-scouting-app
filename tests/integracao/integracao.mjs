@@ -414,6 +414,61 @@ await passo('Registo: campos a mais não dão privilégios', async () => {
 });
 
 // ----------------------------------------------------------------------
+// Entradas hostis: texto com SQL e números que não fazem sentido. O SQL vai sempre com parâmetros (o texto é só texto) e os
+// números são conferidos no servidor (e outra vez na base de dados, com CHECK).
+await passo('Entradas hostis: SQL injection e números inválidos', async () => {
+  const email = `hostil-${sufixo}@exemplo.pt`;
+  const sessao = new Sessao('hostil');
+  ok((await http('POST', '/api/conta/registar', { nome: `Hostil ${sufixo}`, equipa: `Hostil FC ${sufixo}`, email, palavraPasse: SENHA }, anonima)).status === 201, 'conta para os testes hostis criada');
+  ok((await http('POST', '/api/conta/confirmar-email', { token: await ultimoToken(email) }, anonima)).status === 204, 'e confirmada');
+  ok((await http('POST', '/api/conta/entrar', { email, palavraPasse: SENHA }, sessao)).status === 200, 'e com a sessão aberta');
+  const minhaEquipa = (await http('GET', '/api/equipas', undefined, sessao)).json?.find((e) => e.propria);
+  ok(!!minhaEquipa, 'a conta tem a sua equipa');
+
+  // SQL na entrada: nunca entra, nunca dá erro de servidor
+  const tentativas = [
+    { email: "' OR 1=1; --", palavraPasse: "' OR '1'='1" },
+    { email: "a' OR '1'='1@exemplo.pt", palavraPasse: "x' OR '1'='1" },
+    { email, palavraPasse: "' OR '1'='1" },
+    { email, palavraPasse: "x'; UPDATE contas SET admin = true; --" },
+    { email: `${email}' --`, palavraPasse: SENHA },
+  ];
+  for (const t of tentativas) {
+    const r = await http('POST', '/api/conta/entrar', t, new Sessao('injeção'));
+    ok([400, 401].includes(r.status) && r.setCookie.length === 0, `entrar com SQL (${t.email.slice(0, 24)} / ${t.palavraPasse.slice(0, 18)}) = ${r.status} e sem sessão`, descricao(r));
+  }
+  ok((await http('GET', '/api/conta', undefined, sessao)).json?.admin === false, 'e nenhuma conta passou a administradora');
+
+  // SQL guardado como texto: fica igual ao que se escreveu e a tabela continua lá
+  const nomeEquipa = "Robert'); DROP TABLE equipas;--";
+  const criada = await http('POST', '/api/equipas', { nome: nomeEquipa }, sessao);
+  ok(criada.status === 201, 'uma equipa com SQL no nome é criada como outra qualquer', descricao(criada));
+  const lista = await http('GET', '/api/equipas', undefined, sessao);
+  ok(lista.status === 200 && lista.json?.some((e) => e.nome === nomeEquipa), 'e o nome fica guardado tal e qual (texto) e a tabela das equipas continua a existir', descricao(lista));
+  const nomeJogador = "'; DELETE FROM jogadores; --";
+  const jogador = await http('POST', `/api/equipas/${minhaEquipa?.id}/jogadores`, { numero: 7, nome: nomeJogador, posicao: 'PE' }, sessao);
+  ok(jogador.status === 201, 'um jogador com SQL no nome também', descricao(jogador));
+  ok((await http('GET', `/api/equipas/${minhaEquipa?.id}/jogadores`, undefined, sessao)).json?.some((j) => j.nome === nomeJogador && j.numero === 7), 'e fica guardado como texto');
+  // SQL no endereço
+  for (const caminho of ['/api/jogos/1%20OR%201=1', `/api/equipas/${minhaEquipa?.id}%20OR%201=1/jogadores`, `/api/equipas/${minhaEquipa?.id}/estatisticas?parte=1%20OR%201=1`, "/api/jogos/1;DROP%20TABLE%20jogos"]) {
+    const r = await http('GET', caminho, undefined, sessao);
+    ok([400, 404].includes(r.status), `SQL no endereço (${caminho.slice(0, 40)}) = ${r.status}, não 200 nem 500`, descricao(r));
+  }
+
+  // Números que não fazem sentido: -1, 0, 1.5, enormes, texto, vazio
+  for (const [nome, numero] of [['-1', -1], ['0', 0], ['100', 100], ['1,5', 1.5], ['999999999', 999999999], ['99999999999999999999', 99999999999999999999], ['texto', 'abc'], ['vazio', null], ['lista', [1]]]) {
+    const r = await http('POST', `/api/equipas/${minhaEquipa?.id}/jogadores`, { numero, nome: 'Numero', posicao: 'PE' }, sessao);
+    ok(r.status === 400, `número de camisola ${nome} = 400`, descricao(r));
+  }
+  ok((await http('GET', `/api/equipas/${minhaEquipa?.id}/jogadores`, undefined, sessao)).json?.length === 1, 'e nenhum destes pedidos criou jogadores');
+  for (const [nome, id] of [['-1', -1], ['0', 0], ['1,5', 1.5], ['999999999', 999999999], ['texto', 'abc']]) {
+    const r = await http('POST', '/api/jogos', { casaId: minhaEquipa?.id, foraId: id }, sessao);
+    ok(r.status >= 400 && r.status < 500, `jogo contra a equipa ${nome} = ${r.status} (recusado)`, descricao(r));
+  }
+  ok(((await http('GET', '/api/jogos', undefined, sessao)).json ?? []).length === 0, 'e nenhum jogo foi criado');
+});
+
+// ----------------------------------------------------------------------
 // O nginx põe em X-Forwarded-For um único endereço (o do cliente). Aqui fala-se com a API diretamente, por isso cada
 // "cliente" é um endereço inventado (gama de documentação 198.51.100.0/24); o do próprio teste (127.0.0.1) fica de fora
 // dos limites por Limites__Ignorar (ver tests/api.sh), senão o resto do teste, que faz centenas de pedidos, bloqueava-se.
